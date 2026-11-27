@@ -1,0 +1,20 @@
+#pragma once
+
+#include <winrt/Windows.UI.Xaml.h>
+#include <string_view>
+
+namespace start_optics { struct Backdrop; }
+
+namespace popup_glass {
+enum class Host { Start, Taskbar, SystemPanels };
+struct Appearance
+{
+    float opacity, refraction;
+    int blur, bodyOpacity, material, textTone;
+    unsigned int tint;
+};
+bool Relevant(Host host, std::wstring_view name, std::wstring_view type);
+void Observe(Host host, winrt::Windows::UI::Xaml::FrameworkElement const& element);
+void FindStartMenus(winrt::Windows::UI::Xaml::XamlRoot const& root);
+void Update(bool enabled, Appearance const& panel, Appearance const& popup, start_optics::Backdrop const* screen);
+}
