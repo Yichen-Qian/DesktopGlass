@@ -4,13 +4,13 @@
 #include <windows.h>
 #undef GetCurrentTime
 #include <winrt/Windows.Foundation.h>
-#include "StartOptics.h"
+#include "GlassOptics.h"
 #include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstring>
 
-namespace start_optics {
+namespace glass_optics {
 
 namespace {
 
@@ -111,9 +111,7 @@ bool Backdrop::Contains(RECT panel) const noexcept
 
 unsigned char const* Backdrop::Pixel(int x, int y) const noexcept
 {
-    const auto column = std::clamp<LONG>(x, bounds.left, bounds.right - 1) - bounds.left;
-    const auto row = std::clamp<LONG>(y, bounds.top, bounds.bottom - 1) - bounds.top;
-    return pixels.data() + 4 * (row * (bounds.right - bounds.left) + column);
+    return BackdropView{bounds, pixels.data(), (bounds.right - bounds.left) * 4}.Pixel(x, y);
 }
 
 float Backdrop::MeanBrightness(RECT panel) const noexcept
@@ -186,93 +184,97 @@ bool RenderPixels(unsigned char* target, int stride, RECT bounds, float scale, f
         return amount * amount;
     };
     const auto strength = .86f + .58f * settings.opacity;
+    const auto blurRadius = std::sqrt(settings.blur) * scale;
+    const auto rimMargin = static_cast<int>(std::ceil(radius + maximumBand + 1));
 
     for (int y = 0; y < h; ++y)
     {
-    std::memset(target + static_cast<size_t>(y) * stride, 0, static_cast<size_t>(w) * 4);
-    for (int x = 0; x < w; ++x)
-    {
-        const auto localX = x + .5f - cx;
-        const auto localY = y + .5f - cy;
-        const auto qx = std::abs(localX) - cx + radius;
-        const auto qy = std::abs(localY) - cy + radius;
-        const auto offset = static_cast<size_t>(y) * stride + 4 * x;
-        if (qx < -maximumBand && qy < -maximumBand)
+        std::memset(target + static_cast<size_t>(y) * stride, 0, static_cast<size_t>(w) * 4);
+        const bool clearMiddleRow = !bodyAlpha && y >= rimMargin && y < h - rimMargin && w > 2 * rimMargin;
+        for (int x = 0; x < w; ++x)
         {
-            if (bodyAlpha) std::memcpy(target + offset, body.data(), body.size());
-            continue;
-        }
-        const auto ox = (std::max)(0.f, qx);
-        const auto oy = (std::max)(0.f, qy);
-        const auto corner = std::hypot(ox, oy);
-        const auto depth = radius - corner - (std::min)(0.f, (std::max)(qx, qy));
-        const auto coverage = std::clamp(depth + .5f, 0.f, 1.f);
-        if (coverage <= 0) continue;
-
-        const auto nx = std::copysign(corner > 0 ? ox / corner : (qx > qy ? 1.f : 0.f), localX);
-        const auto ny = std::copysign(corner > 0 ? oy / corner : (qy >= qx ? 1.f : 0.f), localY);
-        const auto curvature = 4 * nx * nx * ny * ny;
-        const auto band = std::lerp(straightBand, maximumBand, curvature);
-        if (depth >= band)
-        {
-            if (bodyAlpha) std::memcpy(target + offset, body.data(), body.size());
-            continue;
-        }
-        const auto relativeDepth = std::max(0.f, depth) / band;
-        const auto bevel = 1 - std::sqrt(relativeDepth * (2 - relativeDepth));
-        // The refracted image gives way to the body across the shoulder, with a zero slope at the join.
-        const auto face = relativeDepth * relativeDepth * (3 - 2 * relativeDepth);
-        const auto shoulder = 1 - face;
-        const auto top = std::clamp((-ny - .58f) / .42f, 0.f, 1.f);
-        const auto bottom = std::clamp((ny - .72f) / .28f, 0.f, 1.f);
-        const auto across = (x + .5f) / w;
-        const auto key = .38f * taper(across, .29f, .34f) * top * top +
-            .16f * taper(across, .79f, .25f) * bottom * bottom;
-        const auto reach = std::clamp((std::min)(w, h) * .64f, 33.f * scale, 98.f * scale);
-        const auto dx = x - mouseX, dy = y - mouseY;
-        const auto distance = (dx * dx + dy * dy) / (reach * reach);
-        const auto pointerLight = finish == Finish::Tracking && distance < 1.f ?
-            .78f * (1 - distance) * (1 - distance) : 0.f;
-        const auto lip = bell(depth / scale, .7f, .68f);
-        const auto innerReflection = shoulder * bell(depth / scale, 2.6f, 1.25f);
-        const auto specular = finish == Finish::Lens ? 0.f : std::min(.92f,
-            ((lip + .14f * innerReflection) * key + (lip + .40f * innerReflection) * pointerLight) * strength);
-        const auto lens = std::clamp((bevel * (2.35f + curvature * .95f) +
-            .28f * shoulder) * settings.refraction, 0.f, 1.f);
-        const auto reflected = (bevel + .17f * shoulder) * (.13f + .22f * curvature) * strength;
-        const auto side = lip * .095f * nx * nx * strength;
-        const auto edgeAlpha = std::clamp(lens * (.33f + .22f * settings.opacity) +
-            specular + reflected + side, 0.f, .63f + .30f * specular);
-        const auto alpha = coverage * (edgeAlpha + bodyAlpha * (1 - edgeAlpha));
-        target[offset + 3] = static_cast<unsigned char>(std::lround(255 * alpha));
-        for (int channel = 0; channel < 3; ++channel)
-        {
-            // Sample beyond the plate so text and the previous rim cannot enter the refraction.
-            const auto displacement = depth + 1.5f * scale + bevel * settings.refraction * straightBand *
-                (1.22f + .60f * curvature + (1 - channel) * .106f);
-            const auto sx = bounds.left + x + nx * displacement;
-            const auto sy = bounds.top + y + ny * displacement;
-            auto color = Sample(sample, sx, sy, channel);
-            if (settings.blur > 0)
+            if (clearMiddleRow && x == rimMargin) x = w - rimMargin;
+            const auto localX = x + .5f - cx;
+            const auto localY = y + .5f - cy;
+            const auto qx = std::abs(localX) - cx + radius;
+            const auto qy = std::abs(localY) - cy + radius;
+            const auto offset = static_cast<size_t>(y) * stride + 4 * x;
+            if (qx < -maximumBand && qy < -maximumBand)
             {
-                const auto dx = -ny * std::sqrt(settings.blur) * scale;
-                const auto dy = nx * std::sqrt(settings.blur) * scale;
-                for (int direction : {-1, 1})
-                    color += Sample(sample, sx + direction * dx, sy + direction * dy, channel);
-                color /= 3;
+                if (bodyAlpha) std::memcpy(target + offset, body.data(), body.size());
+                continue;
             }
-            const auto outside = depth + (2.f + 1.1f * bevel * straightBand / scale) * scale;
-            const auto rx = bounds.left + x + nx * outside;
-            const auto ry = bounds.top + y + ny * outside;
-            color = std::lerp(color, Sample(sample, rx, ry, channel), reflected);
-            if (settings.tint >> 24)
-                color = std::lerp(color, linear[(settings.tint >> (channel * 8)) & 255], .24f);
-            color *= 1 - side;
-            const auto value = std::clamp(std::lerp(color, .98f, specular), 0.f, 1.f);
-            target[offset + channel] = static_cast<unsigned char>(std::lround(coverage *
-                (encoded[std::lround(value * 4096)] * edgeAlpha + body[channel] * (1 - edgeAlpha))));
+            const auto ox = (std::max)(0.f, qx);
+            const auto oy = (std::max)(0.f, qy);
+            const auto corner = std::hypot(ox, oy);
+            const auto depth = radius - corner - (std::min)(0.f, (std::max)(qx, qy));
+            const auto coverage = std::clamp(depth + .5f, 0.f, 1.f);
+            if (coverage <= 0) continue;
+
+            const auto nx = std::copysign(corner > 0 ? ox / corner : (qx > qy ? 1.f : 0.f), localX);
+            const auto ny = std::copysign(corner > 0 ? oy / corner : (qy >= qx ? 1.f : 0.f), localY);
+            const auto curvature = 4 * nx * nx * ny * ny;
+            const auto band = std::lerp(straightBand, maximumBand, curvature);
+            if (depth >= band)
+            {
+                if (bodyAlpha) std::memcpy(target + offset, body.data(), body.size());
+                continue;
+            }
+            const auto relativeDepth = std::max(0.f, depth) / band;
+            const auto bevel = 1 - std::sqrt(relativeDepth * (2 - relativeDepth));
+            // The refracted image gives way to the body across the shoulder, with a zero slope at the join.
+            const auto face = relativeDepth * relativeDepth * (3 - 2 * relativeDepth);
+            const auto shoulder = 1 - face;
+            const auto top = std::clamp((-ny - .58f) / .42f, 0.f, 1.f);
+            const auto bottom = std::clamp((ny - .72f) / .28f, 0.f, 1.f);
+            const auto across = (x + .5f) / w;
+            const auto key = .38f * taper(across, .29f, .34f) * top * top +
+                .16f * taper(across, .79f, .25f) * bottom * bottom;
+            const auto reach = std::clamp((std::min)(w, h) * .64f, 33.f * scale, 98.f * scale);
+            const auto dx = x - mouseX, dy = y - mouseY;
+            const auto distance = (dx * dx + dy * dy) / (reach * reach);
+            const auto pointerLight = finish == Finish::Tracking && distance < 1.f ?
+                .78f * (1 - distance) * (1 - distance) : 0.f;
+            const auto lip = bell(depth / scale, .7f, .68f);
+            const auto innerReflection = shoulder * bell(depth / scale, 2.6f, 1.25f);
+            const auto specular = finish == Finish::Lens ? 0.f : std::min(.92f,
+                ((lip + .14f * innerReflection) * key + (lip + .40f * innerReflection) * pointerLight) * strength);
+            const auto lens = std::clamp((bevel * (2.35f + curvature * .95f) +
+                .28f * shoulder) * settings.refraction, 0.f, 1.f);
+            const auto reflected = (bevel + .17f * shoulder) * (.13f + .22f * curvature) * strength;
+            const auto side = lip * .095f * nx * nx * strength;
+            const auto edgeAlpha = std::clamp(lens * (.33f + .22f * settings.opacity) +
+                specular + reflected + side, 0.f, .63f + .30f * specular);
+            const auto alpha = coverage * (edgeAlpha + bodyAlpha * (1 - edgeAlpha));
+            target[offset + 3] = static_cast<unsigned char>(std::lround(255 * alpha));
+            for (int channel = 0; channel < 3; ++channel)
+            {
+                // Sample beyond the plate so text and the previous rim cannot enter the refraction.
+                const auto displacement = depth + 1.5f * scale + bevel * settings.refraction * straightBand *
+                    (1.22f + .60f * curvature + (1 - channel) * .106f);
+                const auto sx = bounds.left + x + nx * displacement;
+                const auto sy = bounds.top + y + ny * displacement;
+                auto color = Sample(sample, sx, sy, channel);
+                if (settings.blur > 0)
+                {
+                    const auto dx = -ny * blurRadius;
+                    const auto dy = nx * blurRadius;
+                    for (int direction : {-1, 1})
+                        color += Sample(sample, sx + direction * dx, sy + direction * dy, channel);
+                    color /= 3;
+                }
+                const auto outside = depth + (2.f + 1.1f * bevel * straightBand / scale) * scale;
+                const auto rx = bounds.left + x + nx * outside;
+                const auto ry = bounds.top + y + ny * outside;
+                color = std::lerp(color, Sample(sample, rx, ry, channel), reflected);
+                if (settings.tint >> 24)
+                    color = std::lerp(color, linear[(settings.tint >> (channel * 8)) & 255], .24f);
+                color *= 1 - side;
+                const auto value = std::clamp(std::lerp(color, .98f, specular), 0.f, 1.f);
+                target[offset + channel] = static_cast<unsigned char>(std::lround(coverage *
+                    (encoded[std::lround(value * 4096)] * edgeAlpha + body[channel] * (1 - edgeAlpha))));
+            }
         }
-    }
     }
     return true;
 }
@@ -293,12 +295,12 @@ bool Frame::Render(RECT bounds, float scale, float radius, POINT pointer, Finish
 }
 
 extern "C" int __stdcall RenderDesktopGlass(unsigned char* output, int outputStride, RECT const* plate, float scale,
-    float radius, POINT const* pointer, int finish, start_optics::Settings const* settings, unsigned char const* input,
+    float radius, POINT const* pointer, int finish, glass_optics::Settings const* settings, unsigned char const* input,
     int inputStride, RECT const* source) noexcept
 {
     if (!plate || !source || !pointer || !settings || finish < 0 || finish > 2) return 0;
-    return start_optics::RenderPixels(output, outputStride, *plate, scale, radius, *pointer,
-        static_cast<start_optics::Finish>(finish), *settings, {*source, input, inputStride});
+    return glass_optics::RenderPixels(output, outputStride, *plate, scale, radius, *pointer,
+        static_cast<glass_optics::Finish>(finish), *settings, {*source, input, inputStride});
 }
 
 }

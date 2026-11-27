@@ -4,7 +4,7 @@
 #include <winrt/Windows.UI.Xaml.h>
 #include <winrt/Windows.UI.Xaml.Controls.h>
 
-namespace start_optics {
+namespace glass_optics {
 
 class SurfaceBlur
 {

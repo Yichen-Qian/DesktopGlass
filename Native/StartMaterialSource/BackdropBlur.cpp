@@ -64,7 +64,7 @@ struct GaussianBlur : winrt::implements<GaussianBlur, effects::IGraphicsEffect,
 
 }
 
-namespace start_optics {
+namespace glass_optics {
 
 void SurfaceBlur::Clear() noexcept
 {

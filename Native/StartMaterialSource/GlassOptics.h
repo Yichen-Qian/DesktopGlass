@@ -1,11 +1,12 @@
 #pragma once
 
 #include <windows.h>
+#include "MaterialProtocol.h"
 #include <vector>
 #include <winrt/Windows.UI.Xaml.Media.Imaging.h>
 #include <winrt/Windows.Storage.Streams.h>
 
-namespace start_optics {
+namespace glass_optics {
 
 enum class Finish { Lens, Highlight, Tracking };
 

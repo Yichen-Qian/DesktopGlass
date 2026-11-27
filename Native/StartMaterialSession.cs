@@ -1,23 +1,22 @@
 using System.ComponentModel;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
-using System.Security.AccessControl;
-using System.Security.Cryptography;
-using System.Security.Principal;
 using System.Text;
 using Microsoft.Win32.SafeHandles;
 
 namespace DesktopGlass;
 
+internal enum ShellArea { Start, Search, Taskbar, Flyouts }
+
 internal sealed class StartMaterialSession : NativeWindow, IDisposable
 {
     private const string PropertyPrefix = "DesktopGlass.StartMaterial.";
-    private const string ComponentName = "DesktopGlass.StartMaterial.v67.dll";
-    private readonly bool search, taskbar, flyouts;
-    private readonly string packageFamily, hostName;
+    private readonly ShellArea area;
+    private readonly string packageFamily, hostDirectory, hostName;
+    private bool search => area == ShellArea.Search;
+    private bool taskbar => area == ShellArea.Taskbar;
+    private bool flyouts => area == ShellArea.Flyouts;
     private readonly System.Windows.Forms.Timer timer = new() { Interval = 240 };
-    private readonly byte[]? component;
-    private readonly byte[] digest;
     private Appearance appearance;
     private Appearance? insetAppearance;
     private Appearance? popupAppearance;
@@ -27,7 +26,7 @@ internal sealed class StartMaterialSession : NativeWindow, IDisposable
     private Rectangle? panelBounds;
     private uint attemptedPid;
     private long nextConnectionAttempt;
-    private readonly StartToneTracker automaticTone = new();
+    private readonly SurfaceToneTracker automaticTone = new();
     private TextTone publishedTone;
     private SafeFileHandle? glassMapping;
     private IntPtr glassView;
@@ -38,31 +37,26 @@ internal sealed class StartMaterialSession : NativeWindow, IDisposable
     public bool NativeTaskbarReady => taskbar && !disposed && Handle != IntPtr.Zero &&
         GetProp(Handle, PropertyPrefix + "TaskbarReady") != IntPtr.Zero;
 
-    public StartMaterialSession(Appearance appearance, bool search = false, bool taskbar = false, Appearance? inset = null,
-        bool flyouts = false, Appearance? popup = null)
+    public StartMaterialSession(Appearance appearance, ShellArea area = ShellArea.Start, Appearance? inset = null,
+        Appearance? popup = null)
     {
-        this.search = search;
-        this.taskbar = taskbar;
-        this.flyouts = flyouts;
-        (packageFamily, hostName) = taskbar ? ("", "explorer") : flyouts ? ("Microsoft.Windows.ShellExperienceHost_cw5n1h2txyewy", "ShellExperienceHost") : search
-            ? ("MicrosoftWindows.Client.CBS_cw5n1h2txyewy", "SearchHost")
-            : ("Microsoft.Windows.StartMenuExperienceHost_cw5n1h2txyewy", "StartMenuExperienceHost");
+        this.area = area;
+        (packageFamily, hostDirectory, hostName, var relay) = area switch
+        {
+            ShellArea.Taskbar => ("", "", "explorer", "TaskbarMaterial"),
+            ShellArea.Search => ("MicrosoftWindows.Client.CBS_cw5n1h2txyewy", "MicrosoftWindows.Client.CBS_cw5n1h2txyewy",
+                "SearchHost", "SearchMaterial"),
+            ShellArea.Flyouts => ("Microsoft.Windows.ShellExperienceHost_cw5n1h2txyewy", "ShellExperienceHost_cw5n1h2txyewy",
+                "ShellExperienceHost", "FlyoutMaterial"),
+            _ => ("Microsoft.Windows.StartMenuExperienceHost_cw5n1h2txyewy", "Microsoft.Windows.StartMenuExperienceHost_cw5n1h2txyewy",
+                "StartMenuExperienceHost", "StartMaterial")
+        };
         this.appearance = appearance;
         insetAppearance = inset;
         popupAppearance = popup;
         SetAppearance(appearance);
-        using var image = typeof(StartMaterialSession).Assembly.GetManifestResourceStream("DesktopGlass.StartMaterial");
-        if (image is null)
-        {
-            digest = [];
-            return;
-        }
-        using var buffer = new MemoryStream();
-        image.CopyTo(buffer);
-        component = buffer.ToArray();
-        digest = SHA256.HashData(component);
-        var caption = flyouts ? "DesktopGlass.FlyoutMaterial.Control.67" :
-            taskbar ? "DesktopGlass.TaskbarMaterial.Control.67" : search ? "DesktopGlass.SearchMaterial.Control.67" : "DesktopGlass.StartMaterial.Control.67";
+        if (!NativeMaterial.IsAvailable) return;
+        var caption = "DesktopGlass." + relay + ".Control" + NativeMaterial.Suffix;
         CreateHandle(new CreateParams { Caption = caption,
             Style = unchecked((int)0x80000000), ExStyle = 0x08000080 });
         timer.Tick += (_, _) => Update();
@@ -135,8 +129,8 @@ internal sealed class StartMaterialSession : NativeWindow, IDisposable
                 if (panel is null || !flyouts && !ShellReader.OwnsPoint(panel,
                     new(panel.Bounds.Left + panel.Bounds.Width / 2, panel.Bounds.Top + panel.Bounds.Height / 2)))
                     return (panel, null, null);
-                return (panel, automatic && !flyouts ? StartBackdrop.Sample(panel.Bounds) : null,
-                    taskbar ? null : StartBackdrop.CaptureGlass(panel));
+                return (panel, automatic && !flyouts ? BackdropCapture.Sample(panel.Bounds) : null,
+                    taskbar ? null : BackdropCapture.CaptureGlass(panel));
             });
         }
     }
@@ -147,7 +141,7 @@ internal sealed class StartMaterialSession : NativeWindow, IDisposable
         {
             if (glassMappingPath is null)
             {
-                if (DeriveAppContainerSidFromAppContainerName(packageFamily, out var package) < 0) return;
+                if (NativeMaterial.DeriveAppContainerSidFromAppContainerName(packageFamily, out var package) < 0) return;
                 try
                 {
                     var path = new StringBuilder(512);
@@ -156,9 +150,9 @@ internal sealed class StartMaterialSession : NativeWindow, IDisposable
                         Set("GlassTransport", -100 - Marshal.GetLastWin32Error());
                         return;
                     }
-                    glassMappingPath = path + @"\DesktopGlass.EdgePixels.67";
+                    glassMappingPath = path + @"\DesktopGlass.EdgePixels" + NativeMaterial.Suffix;
                 }
-                finally { FreeSid(package); }
+                finally { NativeMaterial.FreeSid(package); }
             }
             var mapping = OpenFileMapping(2, false, glassMappingPath);
             if (mapping.IsInvalid)
@@ -254,8 +248,13 @@ internal sealed class StartMaterialSession : NativeWindow, IDisposable
     [DllImport("user32.dll", CharSet = CharSet.Unicode)]
     private static extern IntPtr GetProp(IntPtr window, string name);
 
-    private ShellWindow? ReadPanel() => taskbar ? ShellReader.ReadVisiblePrimaryTaskbar() : flyouts ? ShellReader.ReadVisibleSystemPanel() :
-        search ? ShellReader.ReadVisibleSearch() : ShellReader.ReadVisibleStart();
+    private ShellWindow? ReadPanel() => area switch
+    {
+        ShellArea.Taskbar => ShellReader.ReadVisiblePrimaryTaskbar(),
+        ShellArea.Flyouts => ShellReader.ReadVisibleSystemPanel(),
+        ShellArea.Search => ShellReader.ReadVisibleSearch(),
+        _ => ShellReader.ReadVisibleStart()
+    };
 
     private async Task<Process?> ConnectVisiblePanel()
     {
@@ -271,18 +270,14 @@ internal sealed class StartMaterialSession : NativeWindow, IDisposable
         {
             start = Process.GetProcessById((int)pid);
             var windows = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
-            var hostDirectory = flyouts ? "ShellExperienceHost_cw5n1h2txyewy" : packageFamily;
             var expected = taskbar ? Path.Combine(windows, "explorer.exe") :
                 Path.Combine(windows, "SystemApps", hostDirectory, hostName + ".exe");
             using var current = Process.GetCurrentProcess();
             if (start.SessionId != current.SessionId || !SamePath(start.MainModule?.FileName, expected))
                 return null;
 
-            var area = taskbar ? "TaskbarMaterial" : flyouts ? "FlyoutMaterial" : search ? "SearchMaterial" : "StartMaterial";
-            var directory = Path.Combine(AppContext.BaseDirectory, area, Convert.ToHexString(digest));
-            var path = Path.Combine(directory, ComponentName);
+            if (NativeMaterial.Provision(packageFamily) is not { } path) return null;
             var loaded = FindComponent(start, path);
-            Provision(directory, path);
             if (!loaded)
             {
                 var library = NativeLibrary.Load(path);
@@ -330,59 +325,13 @@ internal sealed class StartMaterialSession : NativeWindow, IDisposable
                 if (taskbar && (module.ModuleName.StartsWith("windows-11-taskbar-styler_", StringComparison.OrdinalIgnoreCase) ||
                     string.Equals(module.ModuleName, "ExplorerTAP.dll", StringComparison.OrdinalIgnoreCase)))
                     throw new InvalidOperationException("An existing taskbar styler owns the taskbar.");
-                if (!string.Equals(module.ModuleName, ComponentName, StringComparison.OrdinalIgnoreCase)) continue;
-                if (!SamePath(module.FileName, path) || !HasExpectedImage(module.FileName))
+                if (!string.Equals(module.ModuleName, NativeMaterial.ComponentName, StringComparison.OrdinalIgnoreCase)) continue;
+                if (!SamePath(module.FileName, path) || !NativeMaterial.HasExpectedImage(module.FileName))
                     throw new InvalidOperationException("An incompatible DesktopGlass Start component is already loaded.");
                 return true;
             }
         }
         return false;
-    }
-
-    private void Provision(string directory, string path)
-    {
-        var folder = Directory.CreateDirectory(directory);
-        if ((folder.Attributes & FileAttributes.ReparsePoint) != 0 ||
-            (folder.Parent!.Attributes & FileAttributes.ReparsePoint) != 0)
-            throw new IOException("The Start material directory must be local.");
-        if (!File.Exists(path))
-        {
-            var temporary = Path.Combine(directory, Guid.NewGuid().ToString("N") + ".tmp");
-            try
-            {
-                using (var target = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None))
-                {
-                    target.Write(component!);
-                    target.Flush(flushToDisk: true);
-                }
-                File.Move(temporary, path);
-            }
-            finally { File.Delete(temporary); }
-        }
-        if (!HasExpectedImage(path)) throw new IOException("The bundled Start material component failed verification.");
-        if (taskbar) return;
-
-        Marshal.ThrowExceptionForHR(DeriveAppContainerSidFromAppContainerName(packageFamily, out var package));
-        try
-        {
-            var sid = new SecurityIdentifier(package);
-            var file = new FileInfo(path);
-            var directoryAccess = folder.GetAccessControl(AccessControlSections.Access);
-            var fileAccess = file.GetAccessControl(AccessControlSections.Access);
-            var rule = new FileSystemAccessRule(sid, FileSystemRights.ReadAndExecute, AccessControlType.Allow);
-            directoryAccess.SetAccessRule(rule);
-            fileAccess.SetAccessRule(rule);
-            folder.SetAccessControl(directoryAccess);
-            file.SetAccessControl(fileAccess);
-        }
-        finally { FreeSid(package); }
-    }
-
-    private bool HasExpectedImage(string path)
-    {
-        if ((File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0) return false;
-        using var file = File.OpenRead(path);
-        return SHA256.HashData(file).AsSpan().SequenceEqual(digest);
     }
 
     private static bool SamePath(string? first, string second) =>
@@ -412,8 +361,4 @@ internal sealed class StartMaterialSession : NativeWindow, IDisposable
     private static extern bool SetProp(IntPtr window, string key, IntPtr value);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)]
     private static extern IntPtr RemoveProp(IntPtr window, string key);
-    [DllImport("userenv.dll", CharSet = CharSet.Unicode)]
-    private static extern int DeriveAppContainerSidFromAppContainerName(string name, out IntPtr sid);
-    [DllImport("advapi32.dll")]
-    private static extern IntPtr FreeSid(IntPtr sid);
 }

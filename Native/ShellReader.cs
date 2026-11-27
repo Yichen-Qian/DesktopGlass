@@ -306,7 +306,7 @@ internal static class ShellReader
         try
         {
             using var map = System.IO.MemoryMappedFiles.MemoryMappedFile.OpenExisting(
-                @"Local\DesktopGlass." + name + ".67", System.IO.MemoryMappedFiles.MemoryMappedFileRights.Read);
+                @"Local\DesktopGlass." + name + NativeMaterial.Suffix, System.IO.MemoryMappedFiles.MemoryMappedFileRights.Read);
             using var view = map.CreateViewAccessor(0, 0, System.IO.MemoryMappedFiles.MemoryMappedFileAccess.Read);
             var sequence = view.ReadInt32(0);
             var count = view.ReadInt32(4);

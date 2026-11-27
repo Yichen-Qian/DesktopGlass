@@ -1,6 +1,5 @@
 using System.Drawing.Imaging;
 using System.Runtime.InteropServices;
-using System.Security.Cryptography;
 
 namespace DesktopGlass;
 
@@ -45,26 +44,9 @@ internal static class NativeGlassRenderer
 
     private static RenderFrame? Load()
     {
-        using var resource = typeof(NativeGlassRenderer).Assembly.GetManifestResourceStream("DesktopGlass.StartMaterial");
-        if (resource is null) return null;
         try
         {
-            using var image = new MemoryStream();
-            resource.CopyTo(image);
-            var bytes = image.ToArray();
-            var digest = SHA256.HashData(bytes);
-            var root = Directory.CreateDirectory(Path.Combine(AppContext.BaseDirectory, "GlassRenderer", Convert.ToHexString(digest)));
-            if ((root.Attributes & FileAttributes.ReparsePoint) != 0 ||
-                (root.Parent!.Attributes & FileAttributes.ReparsePoint) != 0) return null;
-            var path = Path.Combine(root.FullName, "DesktopGlass.Optics.dll");
-            if (!File.Exists(path))
-            {
-                var temporary = Path.Combine(root.FullName, Guid.NewGuid().ToString("N") + ".tmp");
-                try { File.WriteAllBytes(temporary, bytes); File.Move(temporary, path); }
-                finally { File.Delete(temporary); }
-            }
-            if ((File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0 ||
-                !SHA256.HashData(File.ReadAllBytes(path)).AsSpan().SequenceEqual(digest)) return null;
+            if (NativeMaterial.Provision() is not { } path) return null;
             var library = NativeLibrary.Load(path);
             return Marshal.GetDelegateForFunctionPointer<RenderFrame>(NativeLibrary.GetExport(library, "RenderDesktopGlass"));
         }

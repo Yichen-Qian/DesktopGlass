@@ -4,7 +4,7 @@
 #include <winrt/Windows.UI.Xaml.h>
 #include <winrt/Windows.Foundation.Numerics.h>
 
-namespace start_optics {
+namespace glass_optics {
 
 enum class GlintShape { None, Tile, ListRow, Button, Search };
 

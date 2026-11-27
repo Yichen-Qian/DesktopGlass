@@ -4,7 +4,7 @@ using System.Buffers.Binary;
 
 namespace DesktopGlass;
 
-internal static class StartBackdrop
+internal static class BackdropCapture
 {
     private const int Columns = 32, Rows = 36;
     private static readonly float[] Linear = Enumerable.Range(0, 256).Select(value =>
@@ -81,7 +81,7 @@ internal static class StartBackdrop
     }
 }
 
-internal sealed class StartToneTracker
+internal sealed class SurfaceToneTracker
 {
     private const float InitialThreshold = .19f, DarkThreshold = .22f, LightThreshold = .17f;
     private const int HoldMilliseconds = 120, MaximumSampleGap = 500;

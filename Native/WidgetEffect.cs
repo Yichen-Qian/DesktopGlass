@@ -2,7 +2,7 @@ namespace DesktopGlass;
 
 internal sealed class WidgetEffect : IDisposable
 {
-    private StartToneTracker tone = new();
+    private SurfaceToneTracker tone = new();
     private ShellWindow? host;
     private Task<(ShellWindow Host, WidgetBoard.Frame? Frame, float? Luminance)>? capture;
     private WidgetBoard.Frame? content;
@@ -52,7 +52,7 @@ internal sealed class WidgetEffect : IDisposable
             nextCapture = now + (plate?.Contains(mouse) == true ? 110 : 215);
             capture = Task.Run(() =>
             {
-                var luminance = readTone && plate is { } box ? StartBackdrop.Sample(new Rectangle(box.X + box.Width / 4,
+                var luminance = readTone && plate is { } box ? BackdropCapture.Sample(new Rectangle(box.X + box.Width / 4,
                     box.Y + box.Height / 2, box.Width / 2, Math.Min(box.Height / 3, 540))) : null;
                 return (windowHost, WidgetBoard.Capture(windowHost, selectedTone == TextTone.Light), luminance);
             });

@@ -12,7 +12,7 @@
 #include <winrt/Windows.UI.Xaml.Media.h>
 #include <winrt/Windows.UI.Xaml.Shapes.h>
 #include <winrt/Windows.UI.Core.h>
-#include "StartOptics.h"
+#include "GlassOptics.h"
 #include "StartGlint.h"
 #include "BackdropBlur.h"
 #include "PopupGlass.h"
@@ -34,11 +34,11 @@ namespace animation = xaml::Media::Animation;
 namespace {
 
 constexpr CLSID classId{0x2b5bb2a6, 0x2e33, 0x4db1, {0x9c, 0x03, 0x3b, 0x97, 0x84, 0xd0, 0xe8, 0x63}};
-constexpr wchar_t startControlTitle[] = L"DesktopGlass.StartMaterial.Control.67";
-constexpr wchar_t searchControlTitle[] = L"DesktopGlass.SearchMaterial.Control.67";
-constexpr wchar_t taskbarControlTitle[] = L"DesktopGlass.TaskbarMaterial.Control.67";
-constexpr wchar_t flyoutControlTitle[] = L"DesktopGlass.FlyoutMaterial.Control.67";
-constexpr wchar_t frameClass[] = L"DesktopGlass.EdgePixels.67";
+constexpr wchar_t startControlTitle[] = L"DesktopGlass.StartMaterial.Control" DG_MATERIAL_SUFFIX;
+constexpr wchar_t searchControlTitle[] = L"DesktopGlass.SearchMaterial.Control" DG_MATERIAL_SUFFIX;
+constexpr wchar_t taskbarControlTitle[] = L"DesktopGlass.TaskbarMaterial.Control" DG_MATERIAL_SUFFIX;
+constexpr wchar_t flyoutControlTitle[] = L"DesktopGlass.FlyoutMaterial.Control" DG_MATERIAL_SUFFIX;
+constexpr wchar_t frameClass[] = L"DesktopGlass.EdgePixels" DG_MATERIAL_SUFFIX;
 constexpr wchar_t modeProperty[] = L"DesktopGlass.StartMaterial.Mode";
 constexpr wchar_t startRelativePath[] =
     L"\\SystemApps\\Microsoft.Windows.StartMenuExperienceHost_cw5n1h2txyewy\\StartMenuExperienceHost.exe";
@@ -304,9 +304,9 @@ bool InAlphabetIndex(xaml::FrameworkElement const& part)
     }));
 }
 
-std::pair<xaml::FrameworkElement, start_optics::GlintShape> SelectionTarget(xaml::FrameworkElement const& part)
+std::pair<xaml::FrameworkElement, glass_optics::GlintShape> SelectionTarget(xaml::FrameworkElement const& part)
 {
-    using start_optics::GlintShape;
+    using glass_optics::GlintShape;
     const auto name = part.Name();
     if (name == L"BorderBackground")
         return {AllAppsRow(part), GlintShape::ListRow};
@@ -340,7 +340,7 @@ std::pair<xaml::FrameworkElement, start_optics::GlintShape> SelectionTarget(xaml
     return {nullptr, GlintShape::None};
 }
 
-start_optics::Settings InsetSettings(HWND relay, bool tray, bool darkBase)
+glass_optics::Settings InsetSettings(HWND relay, bool tray, bool darkBase)
 {
     const auto read = [&](wchar_t const* key, int fallback, int maximum = 100) {
         const auto value = ReadControl(relay, key);
@@ -379,12 +379,12 @@ struct Property
     bool searchDescendant = false;
     foundation::IInspectable original{nullptr};
     foundation::IInspectable applied{nullptr};
-    std::unique_ptr<start_optics::Frame> optics;
-    std::unique_ptr<start_optics::SurfaceBlur> blurLayer;
+    std::unique_ptr<glass_optics::Frame> optics;
+    std::unique_ptr<glass_optics::SurfaceBlur> blurLayer;
     Tone labelTone = Tone::Auto;
     LONG insetSequence = 0;
     RECT insetBounds{};
-    start_optics::Settings insetSettings{};
+    glass_optics::Settings insetSettings{};
     POINT insetPointer{};
     std::vector<StateKey> stateKeys;
     bool observedStates = false;
@@ -495,12 +495,13 @@ struct Property
         original = control.ReadLocalValue(property);
         if (role == Role::Overlay) applied = winrt::box_value(xaml::Visibility::Collapsed);
         else if (role == Role::Decoration || role == Role::GlassShadow) applied = winrt::box_value(0.0);
-        else if (role == Role::PanelRadius) applied = winrt::box_value(xaml::CornerRadius{16,16,16,16});
+        else if (role == Role::PanelRadius) applied = winrt::box_value(xaml::CornerRadius{
+            material_protocol::PanelRadius, material_protocol::PanelRadius, material_protocol::PanelRadius, material_protocol::PanelRadius});
         else if (InsetMaterial(role) || (role == Role::Background && Glass(mode)))
         {
             xaml::Media::ImageBrush brush;
             brush.Stretch(xaml::Media::Stretch::Fill);
-            optics = std::make_unique<start_optics::Frame>();
+            optics = std::make_unique<glass_optics::Frame>();
             applied = brush;
         }
         else if (mode == Mode::ClearLight || role == Role::ChromeFill || role == Role::FolderStroke ||
@@ -540,7 +541,7 @@ struct Property
         }
         else if (role == Role::PanelRadius)
         {
-            if (winrt::unbox_value_or(effective, xaml::CornerRadius{}).TopLeft == 16) return;
+            if (winrt::unbox_value_or(effective, xaml::CornerRadius{}).TopLeft == material_protocol::PanelRadius) return;
         }
         else if (effective == applied) return;
 
@@ -550,7 +551,7 @@ struct Property
         control.SetValue(property, applied);
     }
 
-    void PaintGlass(HWND relay, Mode mode, start_optics::Backdrop const& source)
+    void PaintGlass(HWND relay, Mode mode, glass_optics::Backdrop const& source)
     {
         if (role != Role::Background || !optics) return;
         auto border = element.get().try_as<xaml::Controls::Border>();
@@ -566,11 +567,11 @@ struct Property
             const auto width = bounds.right - bounds.left;
             pointer = {bounds.left + (testPointer == 1 ? width / 5 : width * 4 / 5), bounds.top + 3};
         }
-        const auto finish = static_cast<start_optics::Finish>(static_cast<int>(mode) - static_cast<int>(Mode::Lens));
+        const auto finish = static_cast<glass_optics::Finish>(static_cast<int>(mode) - static_cast<int>(Mode::Lens));
         const auto transparency = ReadControl(relay, L"DesktopGlass.StartMaterial.Transparency");
         const auto refraction = ReadControl(relay, L"DesktopGlass.StartMaterial.Refraction");
         const auto blur = ReadControl(relay, L"DesktopGlass.StartMaterial.Blur");
-        const start_optics::Settings settings{
+        const glass_optics::Settings settings{
             transparency ? 1 - (std::clamp(transparency, 1, 101) - 1) / 100.f : .66f,
             refraction ? (std::clamp(refraction, 1, 101) - 1) / 100.f : .8f,
             static_cast<float>(std::clamp(blur, 1, 31) - 1),
@@ -582,7 +583,7 @@ struct Property
     }
 
     void PaintInset(HWND relay, xaml::FrameworkElement const& panel, RECT panelBounds, float scale,
-        start_optics::Backdrop const& source, LONG sequence, Tone tone, POINT cursor)
+        glass_optics::Backdrop const& source, LONG sequence, Tone tone, POINT cursor)
     {
         if (!InsetMaterial(role) || !optics) return;
         auto control = element.get();
@@ -605,13 +606,13 @@ struct Property
             (darkBase ? 0x152536u : 0xE7EFF8u);
         const auto body = color | static_cast<unsigned int>(std::lround(opacity * 2.55f)) << 24;
         const auto settings = expanded ? InsetSettings(relay, false, darkBase) :
-            start_optics::Settings{.55f, preview ? .87f : .72f, .5f, 0, body};
+            glass_optics::Settings{.55f, preview ? .87f : .72f, .5f, 0, body};
         const auto pointer = expanded ? RimPointer(bounds, cursor, 78.f * scale) : POINT{};
-        const auto radius = expanded ? 16.f : preview ? 5.f : size.Width * .5f;
+        const auto radius = expanded ? material_protocol::PanelRadius : preview ? 5.f : size.Width * .5f;
         if (expanded) ApplyBlur(control, settings.blur, radius);
         if (sequence == insetSequence && settings == insetSettings && EqualRect(&bounds, &insetBounds) &&
             pointer.x == insetPointer.x && pointer.y == insetPointer.y) return;
-        const auto finish = expanded ? start_optics::Finish::Tracking : start_optics::Finish::Highlight;
+        const auto finish = expanded ? glass_optics::Finish::Tracking : glass_optics::Finish::Highlight;
         if (!optics->Render(bounds, scale, radius * scale, pointer, finish, settings, source)) return;
         auto image = applied.as<xaml::Media::ImageBrush>();
         if (image.ImageSource() != optics->Bitmap()) image.ImageSource(optics->Bitmap());
@@ -624,7 +625,7 @@ struct Property
     void ApplyBlur(xaml::FrameworkElement const& control, float amount, float radius)
     {
         if (amount <= 0) { blurLayer.reset(); return; }
-        if (!blurLayer) blurLayer = std::make_unique<start_optics::SurfaceBlur>();
+        if (!blurLayer) blurLayer = std::make_unique<glass_optics::SurfaceBlur>();
         blurLayer->Apply(control, static_cast<int>(amount), radius);
     }
 };
@@ -636,7 +637,7 @@ struct ThreadStyle
 {
     xaml::DispatcherTimer timer;
     std::vector<Property> properties;
-    std::vector<start_optics::Glint> glints;
+    std::vector<glass_optics::Glint> glints;
     search_glass::Surface searchPage;
     winrt::weak_ref<xaml::Controls::Border> searchPanel;
     winrt::weak_ref<xaml::FrameworkElement> startPanel;
@@ -647,13 +648,14 @@ struct ThreadStyle
     ULONGLONG nextTaskbarTargets = 0;
     ULONGLONG nextTrayTargets = 0;
     winrt::weak_ref<xaml::Controls::Border> trayPanel;
-    start_optics::Backdrop trayBackdrop;
-    start_optics::SurfaceBlur taskbarBlur;
+    glass_optics::Backdrop trayBackdrop;
+    glass_optics::SurfaceBlur taskbarBlur;
     ULONGLONG nextTraySample = 0;
     Mode mode = Mode::System;
     Tone preferredTone = Tone::Auto;
     ULONGLONG nextSample = 0;
-    start_optics::Backdrop backdrop;
+    ULONGLONG nextTextRefresh = 0;
+    glass_optics::Backdrop backdrop;
     winrt::handle mapping;
     void* mappedPixels = nullptr;
     LONG lastGlassSequence = 0;
@@ -685,7 +687,7 @@ struct ThreadStyle
         struct Map { volatile LONG sequence; LONG count; RECT bounds; RECT targets[capacity]; };
         if (!mapping)
             mapping.attach(CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, sizeof(Map),
-                tray ? L"Local\\DesktopGlass.TrayTargets.67" : L"Local\\DesktopGlass.TaskbarTargets.67"));
+                tray ? L"Local\\DesktopGlass.TrayTargets" DG_MATERIAL_SUFFIX : L"Local\\DesktopGlass.TaskbarTargets" DG_MATERIAL_SUFFIX));
         if (!mapping) return;
         std::array<RECT, capacity> targets{};
         int count = 0;
@@ -735,7 +737,7 @@ struct ThreadStyle
         const auto bytes = header[1];
         if (bytes < 16 || static_cast<size_t>(bytes) > capacity - 8) return;
         const auto* data = static_cast<unsigned char const*>(mappedPixels) + 8;
-        start_optics::Backdrop captured;
+        glass_optics::Backdrop captured;
         if (!captured.Read(data, static_cast<size_t>(bytes))) return;
         MemoryBarrier();
         if (sequence != header[0]) return;
@@ -957,9 +959,9 @@ struct ThreadStyle
             const bool darkBase = preferredTone == Tone::Light ||
                 (preferredTone == Tone::Auto && panel.ActualTheme() == xaml::ElementTheme::Dark);
             const auto settings = InsetSettings(relay, true, darkBase);
-            property.ApplyBlur(panel, settings.blur, 16.f);
+            property.ApplyBlur(panel, settings.blur, material_protocol::PanelRadius);
             const auto image = property.applied.try_as<xaml::Media::ImageBrush>();
-            if (image && property.optics->Render(bounds, scale, 16 * scale, pointer, start_optics::Finish::Tracking,
+            if (image && property.optics->Render(bounds, scale, material_protocol::PanelRadius * scale, pointer, glass_optics::Finish::Tracking,
                 settings, trayBackdrop) && image.ImageSource() != property.optics->Bitmap())
                 image.ImageSource(property.optics->Bitmap());
         }
@@ -1009,6 +1011,10 @@ struct ThreadStyle
                             property.role == Role::AllAppsFill) continue;
                         try { property.KeepMaterial(mode); } catch (...) {}
                     }
+            }
+            if (now >= nextTextRefresh)
+            {
+                nextTextRefresh = now + 115;
                 RefreshLabels();
             }
             if (mode != Mode::System && !TaskbarHost())
@@ -1110,12 +1116,12 @@ void BindTaskbarElement(xaml::FrameworkElement const& control)
     }));
     if (taskIcon && std::none_of(styles->glints.begin(), styles->glints.end(), [&](auto const& entry) {
         return entry.element.get() == control;
-    })) styles->glints.push_back({winrt::make_weak(control), search ? start_optics::GlintShape::Search :
-        start_optics::GlintShape::Button, {}});
+    })) styles->glints.push_back({winrt::make_weak(control), search ? glass_optics::GlintShape::Search :
+        glass_optics::GlintShape::Button, {}});
     if (trayIcon && winrt::get_class_name(taskbar) == L"SystemTray.NotificationAreaOverflow" &&
         std::none_of(styles->glints.begin(), styles->glints.end(), [&](auto const& entry) {
             return entry.element.get() == control;
-        })) styles->glints.push_back({winrt::make_weak(control), start_optics::GlintShape::Button, {}, true});
+        })) styles->glints.push_back({winrt::make_weak(control), glass_optics::GlintShape::Button, {}, true});
     if (!selection) return;
 
     auto border = control.try_as<xaml::Controls::Border>();
@@ -1134,7 +1140,7 @@ void BindTaskbarElement(xaml::FrameworkElement const& control)
     const auto item = std::find_if(styles->glints.begin(), styles->glints.end(), [&](auto const& entry) {
         return entry.element.get() == owner;
     });
-    const auto reach = search ? start_optics::GlintShape::Search : start_optics::GlintShape::Button;
+    const auto reach = search ? glass_optics::GlintShape::Search : glass_optics::GlintShape::Button;
     const auto tray = static_cast<bool>(FindAncestor(owner, [](auto const& element) {
         return winrt::get_class_name(element) == L"SystemTray.NotificationAreaOverflow";
     }));
@@ -1290,7 +1296,7 @@ struct Site : winrt::implements<Site, IObjectWithSite, IVisualTreeServiceCallbac
             }
             if (!search && panelBorder) styles->startPanel = winrt::make_weak(control);
             const auto [selectionOwner, shape] = search ?
-                std::pair{searchGlint ? control : nullptr, start_optics::GlintShape::Search} : SelectionTarget(control);
+                std::pair{searchGlint ? control : nullptr, glass_optics::GlintShape::Search} : SelectionTarget(control);
             if (selectionOwner)
             {
                 const auto existing = std::find_if(styles->glints.begin(), styles->glints.end(), [&](auto const& entry) {

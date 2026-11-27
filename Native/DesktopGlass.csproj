@@ -12,6 +12,7 @@
   </PropertyGroup>
   <ItemGroup>
     <FrameworkReference Include="Microsoft.WindowsDesktop.App.WPF" />
+    <EmbeddedResource Include="MaterialProtocol.json" LogicalName="DesktopGlass.MaterialProtocol" />
     <EmbeddedResource Include="$(StartMaterialBinary)" LogicalName="DesktopGlass.StartMaterial"
                       Condition="'$(StartMaterialBinary)' != ''" />
   </ItemGroup>

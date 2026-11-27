@@ -19,3 +19,10 @@ pwsh -File .\Native\Build-DesktopGlass.ps1 -OutputDirectory .\artifacts\release
 ```
 
 `Native` 包含运行时代码、应用图标、清单和构建脚本。历史 HTML 原型和截图保留在本地工作目录。
+
+## 代码入口
+
+- `Program.cs` 启动托盘程序，`TrayApp.cs` 管理配置、设置窗口和退出。
+- `ShellEffects.cs` 调度显示层，`StartMaterialSession.cs` 连接系统面板，`WidgetEffect.cs` 协调小组件内容和原生窗口恢复。
+- `GlassOptics.cpp` 为各面板计算折射与高光。`NativeMaterial.cs` 校验和部署一份共享原生组件，`MaterialProtocol.json` 提供 C# 和 C++ 共用的协议版本与面板圆角。
+- `DesktopGlassDiagnostics.cs` 提供构建后的 `--check` 验证入口。

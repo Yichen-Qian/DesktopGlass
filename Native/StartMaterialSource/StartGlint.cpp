@@ -12,7 +12,7 @@ namespace comp = winrt::Windows::UI::Composition;
 using winrt::Windows::Foundation::Numerics::float2;
 using xaml::Hosting::ElementCompositionPreview;
 
-namespace start_optics {
+namespace glass_optics {
 
 void Glint::Hide() noexcept
 {

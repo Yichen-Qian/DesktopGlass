@@ -10,11 +10,16 @@ Import-Module (Join-Path $vs 'Common7\Tools\Microsoft.VisualStudio.DevShell.dll'
 Enter-VsDevShell -VsInstallPath $vs -SkipAutomaticLocation -DevCmdArguments '-arch=x64 -host_arch=x64'
 
 $source = Join-Path $PSScriptRoot 'StartMaterialSource'
+$protocol = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'MaterialProtocol.json') -Raw | ConvertFrom-Json
+$revision = [int]$protocol.Revision
+$panelRadius = [int]$protocol.PanelRadius
+if ($revision -le 0 -or $panelRadius -le 0) { throw 'The material protocol metadata is invalid.' }
 $build = Join-Path $PSScriptRoot 'obj\StartMaterial'
 [void][IO.Directory]::CreateDirectory($build)
-$component = Join-Path $build 'DesktopGlass.StartMaterial.v67.dll'
+$component = Join-Path $build "DesktopGlass.StartMaterial.v$revision.dll"
 $compileArgs = @('/nologo','/std:c++20','/utf-8','/EHsc','/O2','/MT','/LD','/DNOMINMAX',
-    (Join-Path $source 'StartMaterial.cpp'),(Join-Path $source 'StartOptics.cpp'),(Join-Path $source 'StartGlint.cpp'),
+    "/DDG_MATERIAL_REVISION=$revision", "/DDG_PANEL_RADIUS=$panelRadius",
+    (Join-Path $source 'StartMaterial.cpp'),(Join-Path $source 'GlassOptics.cpp'),(Join-Path $source 'StartGlint.cpp'),
     (Join-Path $source 'SearchGlass.cpp'),(Join-Path $source 'BackdropBlur.cpp'),(Join-Path $source 'PopupGlass.cpp'),
     'windowsapp.lib','user32.lib','gdi32.lib','dwmapi.lib','/link',
     "/DEF:$source\StartMaterial.def","/OUT:$component",'/Brepro')

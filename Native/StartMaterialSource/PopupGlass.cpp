@@ -6,7 +6,7 @@
 #include <winrt/Windows.Foundation.Collections.h>
 #include <winrt/Windows.UI.Xaml.Media.h>
 #include "PopupGlass.h"
-#include "StartOptics.h"
+#include "GlassOptics.h"
 #include "BackdropBlur.h"
 #include <algorithm>
 #include <cmath>
@@ -135,9 +135,9 @@ struct Style
     xaml::DependencyProperty property{nullptr};
     winrt::Windows::Foundation::IInspectable old{nullptr};
     media::Brush latest{nullptr};
-    std::unique_ptr<start_optics::Frame> optics;
-    std::unique_ptr<start_optics::SurfaceBlur> frost;
-    start_optics::Backdrop backdrop;
+    std::unique_ptr<glass_optics::Frame> optics;
+    std::unique_ptr<glass_optics::SurfaceBlur> frost;
+    glass_optics::Backdrop backdrop;
     ULONGLONG nextCapture = 0;
     xaml::ElementTheme originalTheme = xaml::ElementTheme::Default;
     bool changedTheme = false;
@@ -154,7 +154,7 @@ struct Style
     }
 
     void PaintText(xaml::FrameworkElement const& background, RECT bounds, ULONGLONG now, int preferred, unsigned int body,
-        start_optics::Backdrop const* screen)
+        glass_optics::Backdrop const* screen)
     {
         if (now < nextTextPass || (!backdrop.Contains(bounds) && !(screen && screen->Contains(bounds)))) return;
         nextTextPass = now + 110;
@@ -250,7 +250,7 @@ struct Style
         }
     }
 
-    void Paint(bool enabled, Appearance const& appearance, start_optics::Backdrop const* screen)
+    void Paint(bool enabled, Appearance const& appearance, glass_optics::Backdrop const* screen)
     {
         auto item = element.get();
         if (!item || !item.IsLoaded()) return;
@@ -320,10 +320,10 @@ struct Style
             PaintText(item, bounds, now, appearance.textTone, body, screen);
             POINT mouse{};
             GetCursorPos(&mouse);
-            const float corner = 16.f;
+            const auto corner = material_protocol::PanelRadius;
             const auto& opticalBackdrop = screen && screen->Contains(bounds) ? *screen : backdrop;
-            if (!optics) optics = std::make_unique<start_optics::Frame>();
-            if (optics->Render(bounds, scale, corner * scale, mouse, start_optics::Finish::Tracking,
+            if (!optics) optics = std::make_unique<glass_optics::Frame>();
+            if (optics->Render(bounds, scale, corner * scale, mouse, glass_optics::Finish::Tracking,
                 {appearance.opacity, appearance.refraction, static_cast<float>(blur), tint, body},
                 opticalBackdrop))
             {
@@ -333,7 +333,7 @@ struct Style
                 if (item.GetValue(property) != brush) Set(item, brush);
                 if (blur > 0)
                 {
-                    if (!frost) frost = std::make_unique<start_optics::SurfaceBlur>();
+                    if (!frost) frost = std::make_unique<glass_optics::SurfaceBlur>();
                     frost->Apply(item, blur, corner);
                 }
                 else frost.reset();
@@ -399,7 +399,7 @@ void FindStartMenus(xaml::XamlRoot const& root)
         if (popup.IsOpen()) findPresenters(findPresenters, popup.Child(), 0);
 }
 
-void Update(bool enabled, Appearance const& panel, Appearance const& popup, start_optics::Backdrop const* screen)
+void Update(bool enabled, Appearance const& panel, Appearance const& popup, glass_optics::Backdrop const* screen)
 {
     std::erase_if(styles, [](auto const& entry) { return !entry.element.get(); });
     for (auto& entry : styles) try { entry.Paint(enabled, entry.usePopupAppearance ? popup : panel, screen); } catch (...) {}

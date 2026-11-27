@@ -3,7 +3,7 @@
 #include <winrt/Windows.UI.Xaml.h>
 #include <string_view>
 
-namespace start_optics { struct Backdrop; }
+namespace glass_optics { struct Backdrop; }
 
 namespace popup_glass {
 enum class Host { Start, Taskbar, SystemPanels };
@@ -16,5 +16,5 @@ struct Appearance
 bool Relevant(Host host, std::wstring_view name, std::wstring_view type);
 void Observe(Host host, winrt::Windows::UI::Xaml::FrameworkElement const& element);
 void FindStartMenus(winrt::Windows::UI::Xaml::XamlRoot const& root);
-void Update(bool enabled, Appearance const& panel, Appearance const& popup, start_optics::Backdrop const* screen);
+void Update(bool enabled, Appearance const& panel, Appearance const& popup, glass_optics::Backdrop const* screen);
 }
