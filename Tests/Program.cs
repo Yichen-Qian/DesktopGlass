@@ -7,6 +7,7 @@ using System.IO.MemoryMappedFiles;
 using System.Runtime.InteropServices;
 using DesktopGlass;
 
+CheckIdleTaskbarDeadline();
 CheckPanelSampling();
 CheckWidgetCaptureGeneration();
 CheckComponentIsolation();
@@ -14,6 +15,7 @@ CheckFramePublication();
 CheckBackdropFrameOwnership();
 CheckTargetMap();
 CheckLuminance();
+CheckSharedCaptureLuminance();
 Console.WriteLine("Panel observation, widget capture generation, component isolation, protocol revision, frame publication, target map and luminance: OK");
 
 if (args.Contains("--benchmark"))
@@ -27,17 +29,75 @@ if (args.Contains("--benchmark"))
     }
 }
 
+static void CheckIdleTaskbarDeadline()
+{
+    var gate = new IdleTaskbarFrame();
+    var still = new Point(40, 50);
+    var moved = new Point(41, 50);
+    Require(!gate.CanSkip(0, () => still));
+    gate.Publish(still, 105, 720, 1000, 380);
+    Require(gate.CanSkip(90, () => still));
+    Require(!gate.CanSkip(90, () => moved));
+    Require(!gate.CanSkip(105, () => throw new InvalidOperationException("Due work must not query the pointer.")));
+    gate.Publish(still, 600, 800, 900, 380);
+    Require(gate.CanSkip(379, () => still) && !gate.CanSkip(380, () => still));
+    gate.Clear();
+    Require(!gate.CanSkip(90, () => still));
+    Console.WriteLine("Idle taskbar dispatch timing, cursor movement, and invalidation: OK");
+}
+
 static void CheckPanelSampling()
 {
     var panel = new ShellWindow((IntPtr)1, Surface.Start, new(32, 32, 160, 120), 1, "test");
-    using var frame = BackdropFrame.Rent(MaterialWire.Current.FrameHeaderBytes);
-    var noTone = PanelObservation.Read(panel, true, _ => throw new Win32Exception(5), _ => frame);
-    Require(noTone.Panel == panel && noTone.Luminance is null && noTone.Glass == frame && noTone.CaptureFailed);
-    var noFrame = PanelObservation.Read(panel, true, _ => .25f, _ => throw new ExternalException("GDI test failure"));
+    var frameSize = MaterialWire.Current.FrameHeaderBytes;
+    var failedToneFrame = BackdropFrame.Rent(frameSize);
+    using var noTone = PanelObservation.Read(panel, true, _ => throw new Win32Exception(5), (_, sampleTone) =>
+    {
+        Require(sampleTone);
+        return (failedToneFrame, null);
+    });
+    Require(noTone.Panel == panel && noTone.Luminance is null && noTone.Glass == failedToneFrame && noTone.CaptureFailed);
+    var noFrame = PanelObservation.Read(panel, true, _ => .25f, (_, _) => throw new ExternalException("GDI test failure"));
     Require(noFrame.Panel == panel && noFrame.Luminance == .25f && noFrame.Glass is null && noFrame.CaptureFailed);
-    var covered = PanelObservation.Read(panel, false, _ => throw new InvalidOperationException(), _ => throw new InvalidOperationException());
+    var covered = PanelObservation.Read(panel, false, _ => throw new InvalidOperationException(), (_, _) => throw new InvalidOperationException());
     Require(covered.Panel == panel && covered.Glass is null && !covered.CaptureFailed);
     Require(PanelObservation.Read(null, false, null, null).Panel is null);
+    var sharedFrame = BackdropFrame.Rent(frameSize);
+    using var shared = PanelObservation.Read(panel, true, _ => throw new InvalidOperationException("Unexpected second capture"),
+        (_, sampleTone) => (sharedFrame, sampleTone ? .375f : null));
+    Require(shared.Luminance == .375f && shared.Glass == sharedFrame && !shared.CaptureFailed);
+
+    var fixedToneFrame = BackdropFrame.Rent(frameSize);
+    using var fixedTone = PanelObservation.Read(panel, true, null, (_, sampleTone) =>
+    {
+        Require(!sampleTone);
+        return (fixedToneFrame, null);
+    });
+    Require(fixedTone.Luminance is null && fixedTone.Glass == fixedToneFrame && !fixedTone.CaptureFailed);
+
+    var pool = new CountingFramePool();
+    var abandoned = BackdropFrame.Rent(frameSize, pool);
+    try
+    {
+        using var unexpected = PanelObservation.Read(panel, true,
+            _ => throw new InvalidOperationException("Unexpected tone error"), (_, _) => (abandoned, null));
+        throw new Exception("An unexpected sampling error was swallowed.");
+    }
+    catch (InvalidOperationException error) when (error.Message == "Unexpected tone error") { }
+    Require(pool.Returns == 1);
+}
+
+static void CheckSharedCaptureLuminance()
+{
+    using var original = MakeSample(new Size(161, 123));
+    using var padded = new Bitmap(221, 167, PixelFormat.Format32bppArgb);
+    using (var graphics = Graphics.FromImage(padded)) graphics.Clear(Color.White);
+    var panel = new Rectangle(17, 13, original.Width, original.Height);
+    for (var y = 0; y < original.Height; y++)
+    for (var x = 0; x < original.Width; x++)
+        padded.SetPixel(panel.X + x, panel.Y + y, original.GetPixel(x, y));
+    Require(BitConverter.SingleToInt32Bits(BackdropCapture.MeasureLuminance(original)) ==
+        BitConverter.SingleToInt32Bits(BackdropCapture.MeasureLuminance(padded, panel)));
 }
 
 static void CheckBackdropFrameOwnership()

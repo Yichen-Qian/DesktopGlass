@@ -100,7 +100,7 @@ internal static class GlassPainter
     public static bool PaintRim(Bitmap output, Bitmap backdrop, ShellWindow window, Rectangle captureBounds,
         Point pointer, GlassFinish finish, Appearance appearance, Rectangle? dirty = null) =>
         NativeGlassRenderer.Render(output, backdrop, window.Bounds, captureBounds, window.Scale, CornerRadius(window),
-            pointer, finish, appearance, dirty);
+            pointer, finish, appearance, dirty, preferGpu: window.Surface == Surface.Taskbar && finish == GlassFinish.Highlight);
 
     public static Rectangle PointerRimBounds(ShellWindow window, Point pointer)
     {

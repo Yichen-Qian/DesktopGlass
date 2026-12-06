@@ -11,10 +11,10 @@ internal sealed class ShellHostConnection(ShellArea area, string packageFamily, 
     private uint attemptedPid;
     private long nextConnectionAttempt;
 
-    public ShellWindow? ReadPanel() => area switch
+    public ShellWindow? ReadPanel(uint connectedPid = 0) => area switch
     {
         ShellArea.Taskbar => ShellReader.ReadPrimaryTaskbarMaterial(),
-        ShellArea.Flyouts => ShellReader.ReadVisibleSystemPanel(),
+        ShellArea.Flyouts => ShellReader.ReadVisibleSystemPanel(connectedPid),
         ShellArea.Search => ShellReader.ReadVisibleSearch(),
         _ => ShellReader.ReadVisibleStart()
     };

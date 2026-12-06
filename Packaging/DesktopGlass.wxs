@@ -15,6 +15,11 @@
             <RegistryValue Root="HKCU" Key="Software\DesktopGlass\Installer"
                            Name="Installed" Type="integer" Value="1" KeyPath="yes" />
           </Component>
+          <Component Id="TaskbarGpu" Guid="{98088627-8F43-48EE-A6B0-83FC3A910794}">
+            <File Id="TaskbarGpuDll" Source="$(var.GpuPayload)" />
+            <RegistryValue Root="HKCU" Key="Software\DesktopGlass\Installer"
+                           Name="TaskbarGpu" Type="integer" Value="1" KeyPath="yes" />
+          </Component>
         </Directory>
       </Directory>
     </StandardDirectory>
@@ -28,6 +33,7 @@
     </StandardDirectory>
     <Feature Id="DesktopGlass" Title="DesktopGlass" Level="1">
       <ComponentRef Id="DesktopGlassProgram" />
+      <ComponentRef Id="TaskbarGpu" />
       <ComponentRef Id="DesktopGlassShortcut" />
     </Feature>
   </Package>

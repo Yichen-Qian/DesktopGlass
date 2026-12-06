@@ -57,17 +57,7 @@ internal static class ShellReader
     {
         var windows = new List<ShellWindow>();
         foreach (var handle in TaskbarHandles())
-        {
-            if (!IsVisibleAndUncloaked(handle)) continue;
-            if (GetBounds(handle, FrameBounds, out var bounds, Marshal.SizeOf<Rect>()) != 0 &&
-                !GetWindowRect(handle, out bounds)) continue;
-            var box = Rectangle.FromLTRB(bounds.Left, bounds.Top, bounds.Right, bounds.Bottom);
-            if (box.Width < 80 || box.Height < 25) continue;
-            var displayed = Rectangle.Intersect(Screen.FromRectangle(box).Bounds, box);
-            if (displayed.Width < box.Width * .85 || displayed.Height < box.Height * .85 ||
-                !Exposed(handle, displayed)) continue;
-            windows.Add(new(handle, Surface.Taskbar, displayed, Scale(handle), "explorer"));
-        }
+            if (ReadVisibleTaskbar(handle) is { } taskbar) windows.Add(taskbar);
         foreach (var handle in WindowsOfClass("TopLevelWindowForOverflowXamlIsland"))
         {
             if (!IsVisibleAndUncloaked(handle) ||
@@ -85,7 +75,20 @@ internal static class ShellReader
     {
         var handles = TaskbarHandles().Take(2).ToArray();
         if (handles.Length != 1) return null;
-        return ReadAutohideTaskbar(handles[0]) ?? VisibleWindows().Find(window => window.Handle == handles[0]);
+        return ReadAutohideTaskbar(handles[0]) ?? ReadVisibleTaskbar(handles[0]);
+    }
+
+    private static ShellWindow? ReadVisibleTaskbar(IntPtr handle)
+    {
+        if (!IsVisibleAndUncloaked(handle)) return null;
+        if (GetBounds(handle, FrameBounds, out var bounds, Marshal.SizeOf<Rect>()) != 0 &&
+            !GetWindowRect(handle, out bounds)) return null;
+        var box = Rectangle.FromLTRB(bounds.Left, bounds.Top, bounds.Right, bounds.Bottom);
+        if (box.Width < 80 || box.Height < 25) return null;
+        var displayed = Rectangle.Intersect(Screen.FromRectangle(box).Bounds, box);
+        if (displayed.Width < box.Width * .85 || displayed.Height < box.Height * .85 ||
+            !Exposed(handle, displayed)) return null;
+        return new(handle, Surface.Taskbar, displayed, Scale(handle), "explorer");
     }
 
     public static ShellWindow? ReadAutohideTaskbar()
@@ -172,19 +175,27 @@ internal static class ShellReader
         return null;
     }
 
-    public static ShellWindow? ReadVisibleSystemPanel()
+    public static ShellWindow? ReadVisibleSystemPanel(uint connectedPid = 0)
     {
         var foreground = GetForegroundWindow();
-        foreach (var handle in WindowsOfClass(null).Prepend(foreground).Distinct())
-        {
-            if (!IsVisibleAndUncloaked(handle) || !GetWindowRect(handle, out var rect) ||
-                rect.Right - rect.Left < 100 || rect.Bottom - rect.Top < 80 ||
-                !string.Equals(ReadProcessName(OwnerProcessId(handle)), "ShellExperienceHost", StringComparison.OrdinalIgnoreCase))
-                continue;
-            var bounds = Rectangle.FromLTRB(rect.Left, rect.Top, rect.Right, rect.Bottom);
-            return new(handle, Surface.Taskbar, bounds, Scale(handle), "ShellExperienceHost");
-        }
+        if (ReadSystemPanel(foreground, connectedPid) is { } focused) return focused;
+        foreach (var handle in WindowsOfClass(null))
+            if (handle != foreground && ReadSystemPanel(handle, connectedPid) is { } panel) return panel;
         return null;
+    }
+
+    private static ShellWindow? ReadSystemPanel(IntPtr handle, uint connectedPid)
+    {
+        // A bound session already verified the host image and only accepts this process's frames.
+        // Reject unrelated windows before the more expensive visibility and geometry queries.
+        if (handle == IntPtr.Zero || connectedPid != 0 && OwnerProcessId(handle) != connectedPid ||
+            !IsVisibleAndUncloaked(handle) || !GetWindowRect(handle, out var rect) ||
+            rect.Right - rect.Left < 100 || rect.Bottom - rect.Top < 80 ||
+            connectedPid == 0 &&
+            !string.Equals(ReadProcessName(OwnerProcessId(handle)), "ShellExperienceHost", StringComparison.OrdinalIgnoreCase))
+            return null;
+        return new(handle, Surface.Taskbar, Rectangle.FromLTRB(rect.Left, rect.Top, rect.Right, rect.Bottom),
+            Scale(handle), "ShellExperienceHost");
     }
 
     public static ShellWindow? ReadVisibleWidgetHost()

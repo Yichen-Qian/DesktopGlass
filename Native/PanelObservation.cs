@@ -8,13 +8,24 @@ internal readonly record struct PanelObservation(ShellWindow? Panel, float? Lumi
     : IDisposable
 {
     public static PanelObservation Read(ShellWindow? panel, bool exposed, Func<Rectangle, float?>? tone,
-        Func<ShellWindow, BackdropFrame?>? glass)
+        Func<ShellWindow, bool, (BackdropFrame? Frame, float? Luminance)>? glass)
     {
         if (panel is null || !exposed) return new(panel, null, null, false);
 
-        var luminance = tone is null ? null : ReadOptional(() => tone(panel.Bounds), "panel luminance");
-        var frame = glass is null ? null : ReadOptional(() => glass(panel), "panel backdrop");
-        return new(panel, luminance, frame, tone is not null && luminance is null || glass is not null && frame is null);
+        (BackdropFrame? frame, float? luminance) = glass is null ? default :
+            ReadOptional(() => glass(panel, tone is not null), "panel backdrop");
+        try
+        {
+            if (tone is not null && luminance is null)
+                luminance = ReadOptional(() => tone(panel.Bounds), "panel luminance");
+            return new(panel, luminance, frame,
+                tone is not null && luminance is null || glass is not null && frame is null);
+        }
+        catch
+        {
+            frame?.Dispose();
+            throw;
+        }
     }
 
     public void Dispose() => Glass?.Dispose();

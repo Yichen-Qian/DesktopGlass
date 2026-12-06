@@ -127,9 +127,10 @@ internal sealed class StartMaterialSession : NativeWindow, IDisposable
         if (readingPanel is null && Environment.TickCount64 >= nextPanelRead)
         {
             var automatic = appearance.TextTone == TextTone.Auto;
+            var connectedPid = (uint)connected.Id;
             readingPanel = Task.Run(() =>
             {
-                var panel = host.ReadPanel();
+                var panel = host.ReadPanel(connectedPid);
                 var exposed = panel is not null && (flyouts || ShellReader.OwnsPoint(panel,
                     new(panel.Bounds.Left + panel.Bounds.Width / 2, panel.Bounds.Top + panel.Bounds.Height / 2)));
                 return PanelObservation.Read(panel, exposed,

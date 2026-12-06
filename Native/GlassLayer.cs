@@ -155,10 +155,11 @@ internal sealed class GlassLayer : NativeWindow, IDisposable
     {
         area = window.Bounds;
         var local = new Point(mouse.X - area.Left, mouse.Y - area.Top);
+        if (!rebuild && lastPointer == local) return;
         var rim = GlassPainter.PointerRimBounds(window, local);
         var control = GlassPainter.ControlGlintBounds(window, controls, local);
         var affected = Union(rim, control);
-        if (!rebuild && (lastPointer == local || affected.IsEmpty && previousTaskbarLight.IsEmpty)) return;
+        if (!rebuild && affected.IsEmpty && previousTaskbarLight.IsEmpty) return;
 
         var dirty = rebuild ? new Rectangle(Point.Empty, area.Size) : Union(previousTaskbarLight, affected);
         using (var graphics = Graphics.FromImage(frame!))

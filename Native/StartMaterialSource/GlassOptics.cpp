@@ -53,9 +53,16 @@ float Sample(BackdropView const& image, float x, float y, int channel)
     const auto left = static_cast<int>(std::floor(x));
     const auto top = static_cast<int>(std::floor(y));
     const auto fx = x - left, fy = y - top;
-    return std::lerp(
-        std::lerp(linear[image.Pixel(left, top)[channel]], linear[image.Pixel(left + 1, top)[channel]], fx),
-        std::lerp(linear[image.Pixel(left, top + 1)[channel]], linear[image.Pixel(left + 1, top + 1)[channel]], fx), fy);
+    const auto x0 = std::clamp<LONG>(left, image.bounds.left, image.bounds.right - 1) - image.bounds.left;
+    const auto x1 = std::clamp<LONG>(left + 1, image.bounds.left, image.bounds.right - 1) - image.bounds.left;
+    const auto y0 = std::clamp<LONG>(top, image.bounds.top, image.bounds.bottom - 1) - image.bounds.top;
+    const auto y1 = std::clamp<LONG>(top + 1, image.bounds.top, image.bounds.bottom - 1) - image.bounds.top;
+    const auto horizontal = [&](LONG row) {
+        const auto bytes = image.pixels + static_cast<size_t>(image.stride) * row + channel;
+        return std::lerp(linear[bytes[4 * x0]], linear[bytes[4 * x1]], fx);
+    };
+    const auto first = horizontal(y0);
+    return std::lerp(first, y0 == y1 ? first : horizontal(y1), fy);
 }
 
 }
@@ -191,12 +198,19 @@ bool RenderPixels(unsigned char* target, int stride, RECT bounds, float scale, f
     const auto strength = .86f + .58f * settings.opacity;
     const auto blurRadius = std::sqrt(settings.blur) * scale;
     const auto rimMargin = static_cast<int>(std::ceil(radius + maximumBand + 1));
+    const auto reach = std::clamp((std::min)(w, h) * .64f, 33.f * scale, 98.f * scale);
 
     for (int y = region.top; y < region.bottom; ++y)
     {
         std::memset(target + static_cast<size_t>(y) * stride + 4 * region.left, 0,
             static_cast<size_t>(region.right - region.left) * 4);
         const bool clearMiddleRow = !bodyAlpha && y >= rimMargin && y < h - rimMargin && w > 2 * rimMargin;
+        const auto localY = y + .5f - cy;
+        const auto qy = std::abs(localY) - cy + radius;
+        const auto oy = (std::max)(0.f, qy);
+        const auto dy = y - mouseY;
+        bool horizontalLobesReady = false;
+        float horizontalLip = 0.f, horizontalReflection = 0.f;
         for (int x = region.left; x < region.right; ++x)
         {
             if (clearMiddleRow && x >= rimMargin && x < w - rimMargin)
@@ -205,9 +219,7 @@ bool RenderPixels(unsigned char* target, int stride, RECT bounds, float scale, f
                 if (x >= region.right) break;
             }
             const auto localX = x + .5f - cx;
-            const auto localY = y + .5f - cy;
             const auto qx = std::abs(localX) - cx + radius;
-            const auto qy = std::abs(localY) - cy + radius;
             const auto offset = static_cast<size_t>(y) * stride + 4 * x;
             if (qx < -maximumBand && qy < -maximumBand)
             {
@@ -215,8 +227,8 @@ bool RenderPixels(unsigned char* target, int stride, RECT bounds, float scale, f
                 continue;
             }
             const auto ox = (std::max)(0.f, qx);
-            const auto oy = (std::max)(0.f, qy);
-            const auto corner = std::hypot(ox, oy);
+            // The axial case is exactly the nonzero leg; only corners need hypot.
+            const auto corner = !ox ? oy : !oy ? ox : std::hypot(ox, oy);
             const auto depth = radius - corner - (std::min)(0.f, (std::max)(qx, qy));
             const auto coverage = std::clamp(depth + .5f, 0.f, 1.f);
             if (coverage <= 0) continue;
@@ -240,13 +252,28 @@ bool RenderPixels(unsigned char* target, int stride, RECT bounds, float scale, f
             const auto across = (x + .5f) / w;
             const auto key = .38f * taper(across, .29f, .34f) * top * top +
                 .16f * taper(across, .79f, .25f) * bottom * bottom;
-            const auto reach = std::clamp((std::min)(w, h) * .64f, 33.f * scale, 98.f * scale);
-            const auto dx = x - mouseX, dy = y - mouseY;
+            const auto dx = x - mouseX;
             const auto distance = (dx * dx + dy * dy) / (reach * reach);
             const auto pointerLight = finish == Finish::Tracking && distance < 1.f ?
                 .78f * (1 - distance) * (1 - distance) : 0.f;
-            const auto lip = bell(depth / scale, .7f, .68f);
-            const auto innerReflection = shoulder * bell(depth / scale, 2.6f, 1.25f);
+            float lip, innerReflection;
+            if (qx <= 0.f && qy >= qx)
+            {
+                // Along a straight horizontal edge, depth and band are constant for this row.
+                if (!horizontalLobesReady)
+                {
+                    horizontalLip = bell(depth / scale, .7f, .68f);
+                    horizontalReflection = shoulder * bell(depth / scale, 2.6f, 1.25f);
+                    horizontalLobesReady = true;
+                }
+                lip = horizontalLip;
+                innerReflection = horizontalReflection;
+            }
+            else
+            {
+                lip = bell(depth / scale, .7f, .68f);
+                innerReflection = shoulder * bell(depth / scale, 2.6f, 1.25f);
+            }
             const auto specular = finish == Finish::Lens ? 0.f : std::min(.92f,
                 ((lip + .14f * innerReflection) * key + (lip + .40f * innerReflection) * pointerLight) * strength) * highlightMix;
             const auto lens = std::clamp((bevel * (2.35f + curvature * .95f) +
@@ -257,6 +284,10 @@ bool RenderPixels(unsigned char* target, int stride, RECT bounds, float scale, f
                 (lens * (.33f + .22f * settings.opacity) + reflected + side), 0.f, .63f + .30f * specular);
             const auto alpha = coverage * (edgeAlpha + bodyAlpha * (1 - edgeAlpha));
             target[offset + 3] = static_cast<unsigned char>(std::lround(255 * alpha));
+            const auto outside = depth + std::max(openingGutter * scale,
+                (2.f + 1.1f * bevel * straightBand / scale) * scale);
+            const auto rx = bounds.left + x + nx * outside;
+            const auto ry = bounds.top + y + ny * outside;
             for (int channel = 0; channel < 3; ++channel)
             {
                 // Sample beyond the plate so text and the previous rim cannot enter the refraction.
@@ -273,10 +304,6 @@ bool RenderPixels(unsigned char* target, int stride, RECT bounds, float scale, f
                         color += Sample(sample, sx + direction * dx, sy + direction * dy, channel);
                     color /= 3;
                 }
-                const auto outside = depth + std::max(openingGutter * scale,
-                    (2.f + 1.1f * bevel * straightBand / scale) * scale);
-                const auto rx = bounds.left + x + nx * outside;
-                const auto ry = bounds.top + y + ny * outside;
                 color = std::lerp(color, Sample(sample, rx, ry, channel), reflected);
                 if (settings.tint >> 24)
                     color = std::lerp(color, linear[(settings.tint >> (channel * 8)) & 255], .24f);

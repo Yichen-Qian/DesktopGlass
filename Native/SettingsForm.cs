@@ -279,9 +279,19 @@ internal sealed partial class SettingsForm : Form
             var current = read().For(surface);
             var updated = apply(current, value);
             if (updated != current)
-                write(surface, updated with
-                    { Material = current.Material == Material.Glass ? Material.Glass : Material.Custom });
-            RefreshValues();
+            {
+                updated = updated with
+                    { Material = current.Material == Material.Glass ? Material.Glass : Material.Custom };
+                write(surface, updated);
+            }
+
+            refreshing = true;
+            try
+            {
+                Set((row, slider, number), value);
+                if (updated.Material != current.Material) RefreshMaterialSelection(updated.Material);
+            }
+            finally { refreshing = false; }
         }
     }
 
@@ -343,11 +353,8 @@ internal sealed partial class SettingsForm : Form
                 surfaces[i].ForeColor = i == (int)surface ? accent : ink;
                 surfaces[i].Invalidate();
             }
-            for (var i = 0; i < materials.Length; i++)
-            {
-                materials[i].Width = 77;
-                materials[i].BackColor = presetMaterials[i] == value.Material ? selection : Color.White;
-            }
+            for (var i = 0; i < materials.Length; i++) materials[i].Width = 77;
+            RefreshMaterialSelection(value.Material);
             for (var i = 0; i < colors.Length; i++)
             {
                 colors[i].BackColor = palette[i].Color is int color ? Color.FromArgb(color) : paper;
@@ -375,6 +382,12 @@ internal sealed partial class SettingsForm : Form
             UpdateConfigurationActions();
         }
         finally { refreshing = false; }
+    }
+
+    private void RefreshMaterialSelection(Material material)
+    {
+        for (var i = 0; i < materials.Length; i++)
+            materials[i].BackColor = presetMaterials[i] == material ? selection : Color.White;
     }
 
     private static void Set((FlowLayoutPanel Row, Slider Slider, ValueField Number) controls, int value)

@@ -18,6 +18,8 @@
 #include <algorithm>
 #include <cmath>
 #include <memory>
+#include <optional>
+#include <utility>
 #include <vector>
 
 namespace xaml = winrt::Windows::UI::Xaml;
@@ -554,6 +556,183 @@ struct SelectionEffects
     }
 };
 
+struct QuickTileIdleFill
+{
+    std::vector<winrt::weak_ref<primitives::ToggleButton>> owned;
+    media::SolidColorBrush clear{{0, 255, 255, 255}};
+    ULONGLONG next{};
+    xaml::ElementTheme theme{xaml::ElementTheme::Default};
+    bool parked{};
+    ~QuickTileIdleFill() { Reset(); }
+
+    static bool ObservedWhite(media::Brush const& brush)
+    {
+        const auto solid = brush.try_as<media::SolidColorBrush>();
+        if (!solid) return false;
+        const auto c = solid.Color();
+        return c.A == 0xb3 && c.R == 255 && c.G == 255 && c.B == 255 && solid.Opacity() == 1;
+    }
+
+    void Restore(primitives::ToggleButton const& button) const noexcept
+    {
+        try {
+            const auto property = panes::Control::BackgroundProperty();
+            if (button && button.ReadLocalValue(property) == clear) button.ClearValue(property);
+        } catch (...) {}
+    }
+
+    void Reset() noexcept
+    {
+        for (const auto& entry : owned) Restore(entry.get());
+        owned.clear();
+        next = 0;
+    }
+
+    void Update(xaml::FrameworkElement const& plate, bool keepOnly = false, bool transitionPass = false)
+    {
+        const auto now = GetTickCount64();
+        if (!transitionPass && now < next && parked == keepOnly) return;
+        parked = keepOnly;
+        next = now + 55;
+        HIGHCONTRASTW contrast{sizeof(HIGHCONTRASTW)};
+        if (!SystemParametersInfoW(SPI_GETHIGHCONTRAST, sizeof(contrast), &contrast, 0) ||
+            (contrast.dwFlags & HCF_HIGHCONTRASTON))
+        {
+            Reset();
+            next = now + 250;
+            return;
+        }
+        const auto root = plate.IsLoaded() ? plate.XamlRoot() : xaml::XamlRoot{nullptr};
+        const auto currentTheme = plate.ActualTheme();
+        if (!root || theme != currentTheme)
+        {
+            Reset();
+            theme = currentTheme;
+            next = now + 55;
+            if (!root || keepOnly) return;
+        }
+        const auto property = panes::Control::BackgroundProperty();
+        if (keepOnly)
+        {
+            // A temporary cover or warm close is not ownership loss. Do not
+            // discover or write to covered controls. Retire detached objects.
+            std::erase_if(owned, [&](auto const& entry) {
+                auto btn = entry.get();
+                if (btn && btn.IsLoaded() && btn.IsEnabled() && btn.XamlRoot() == root &&
+                    btn.ReadLocalValue(property) == clear) return false;
+                Restore(btn);
+                return true;
+            });
+            return;
+        }
+        std::vector<primitives::ToggleButton> keep;
+        const auto inspect = [&](panes::GridViewItem const& tile) {
+            if (tile.IsSelected() || !tile.IsEnabled() || !tile.IsLoaded() || tile.ActualWidth() < 66 ||
+                tile.ActualWidth() > 160 || tile.ActualHeight() < 55 || tile.ActualHeight() > 132) return;
+            primitives::ToggleButton main{nullptr}, arrow{nullptr};
+            bool ambiguous = false;
+            unsigned nodes = 0;
+            const auto visit = [&](auto&& self, xaml::DependencyObject const& node, unsigned depth) -> void {
+                if (!node || ambiguous) return;
+                if (depth > 28 || ++nodes > 180) { ambiguous = true; return; }
+                if (auto e = node.try_as<xaml::FrameworkElement>())
+                {
+                    if (e.Visibility() != xaml::Visibility::Visible || e.try_as<panes::Page>() ||
+                        e.try_as<panes::Frame>()) return;
+                    if (auto button = e.try_as<primitives::ToggleButton>())
+                    {
+                        if (std::wstring_view(winrt::get_class_name(button)) != L"QuickActions.AccessibleToggleButton")
+                            { ambiguous = true; return; }
+                        if (e.Name() == L"SplitL2Button")
+                        {
+                            if (arrow) ambiguous = true;
+                            else arrow = button;
+                        }
+                        else
+                        {
+                            const auto id = xaml::Automation::AutomationProperties::GetAutomationId(e);
+                            if (main || !std::wstring_view(id).starts_with(L"Microsoft.QuickAction.") ||
+                                id == L"Microsoft.QuickAction.Cast") ambiguous = true;
+                            else main = button;
+                        }
+                        return;
+                    }
+                }
+                for (int i = 0, n = media::VisualTreeHelper::GetChildrenCount(node); i < n && !ambiguous; ++i)
+                    self(self, media::VisualTreeHelper::GetChild(node, i), depth + 1);
+            };
+            visit(visit, tile, 0);
+            if (!main || ambiguous) return;
+            if (!arrow && main.ActualWidth() < tile.ActualWidth() * .75) return;
+            if (arrow && (media::VisualTreeHelper::GetParent(main) != media::VisualTreeHelper::GetParent(arrow) ||
+                main.ActualWidth() + arrow.ActualWidth() < tile.ActualWidth() * .75)) return;
+            const auto eligible = [&](primitives::ToggleButton const& btn) -> bool {
+                const auto state = btn.IsChecked();
+                if (!state || !btn.IsEnabled() || !btn.IsLoaded() || btn.XamlRoot() != root ||
+                    btn.ActualWidth() < 22 || btn.ActualWidth() > 160 ||
+                    btn.ActualHeight() < 28 || btn.ActualHeight() > 72) return false;
+                if (media::VisualTreeHelper::GetChildrenCount(btn) != 1) return false;
+                const auto presenter = media::VisualTreeHelper::GetChild(btn, 0).try_as<panes::ContentPresenter>();
+                if (!presenter || presenter.Name() != L"ContentPresenter" ||
+                    std::abs(presenter.ActualWidth() - btn.ActualWidth()) > 2 ||
+                    std::abs(presenter.ActualHeight() - btn.ActualHeight()) > 2) return false;
+                const auto local = btn.ReadLocalValue(property);
+                // Preserve the presenter's native template binding and state setters. Only the
+                // verified default source property can be overridden, never the presenter itself.
+                const auto painted = presenter.Background();
+                if (local == clear)
+                {
+                    // Pointer/press/focus state brushes belong to the template.
+                    // Don't clear our default merely because one takes over.
+                    if (!state.Value()) return true;
+                    // Keep only if the selected native brush can still show;
+                    // fail back to the native default on an unknown template.
+                    const auto selected = painted.try_as<media::SolidColorBrush>();
+                    if (!selected) return false;
+                    const auto c = selected.Color();
+                    return c.A >= 220 && (std::max)({c.R,c.G,c.B}) - (std::min)({c.R,c.G,c.B}) >= 40;
+                }
+                return !state.Value() && !btn.IsPressed() && !btn.IsPointerOver() &&
+                    btn.FocusState() != xaml::FocusState::Keyboard &&
+                    local == xaml::DependencyProperty::UnsetValue() && ObservedWhite(btn.Background()) &&
+                    ObservedWhite(painted);
+            };
+            if (!eligible(main) || (arrow && !eligible(arrow))) return;
+            const auto apply = [&](primitives::ToggleButton const& btn) {
+                keep.push_back(btn);
+                if (btn.ReadLocalValue(property) == clear) return;
+                owned.push_back(winrt::make_weak(btn));
+                btn.Background(clear);
+            };
+            apply(main);
+            if (arrow) apply(arrow);
+        };
+        unsigned total{}, tiles{};
+        const auto scan = [&](auto&& self, xaml::DependencyObject const& node, unsigned depth, bool l1) -> void {
+            if (!node || depth > 23 || ++total > 450 || tiles >= 18) return;
+            if (auto e = node.try_as<xaml::FrameworkElement>())
+            {
+                if (e.Name() == L"L2Frame" || e.try_as<panes::Frame>() || (l1 && e.try_as<panes::Page>()) ||
+                    e.Visibility() != xaml::Visibility::Visible) return;
+                l1 = l1 || e.Name() == L"L1Grid";
+                if (l1) if (auto tile = e.try_as<panes::GridViewItem>()) { ++tiles; inspect(tile); return; }
+            }
+            for (int i = 0, n = media::VisualTreeHelper::GetChildrenCount(node); i < n && total < 450 && tiles < 18; ++i)
+                self(self, media::VisualTreeHelper::GetChild(node, i), depth + 1, l1);
+        };
+        scan(scan, plate, 0, false);
+        std::erase_if(owned, [&](auto const& entry) {
+            if (auto btn = entry.get()) {
+                if (std::find(keep.begin(), keep.end(), btn) != keep.end()) return false;
+                Restore(btn);
+            }
+            return true;
+        });
+    }
+};
+
+#include "QuickSettingsDecoration.inl"
+
 struct Style
 {
     Part part;
@@ -564,6 +743,7 @@ struct Style
     media::Brush latest{nullptr};
     std::vector<ChromeOverride> chrome;
     std::unique_ptr<SelectionEffects> selection;
+    std::unique_ptr<QuickTileIdleFill> quickTileIdleFill;
     bool taskbarMenu = false, windowedMenu = false;
     RECT openingBounds{};
     ULONGLONG firstSampleAfter = 0;
@@ -578,6 +758,9 @@ struct Style
     bool changedTheme = false;
     std::vector<TextColor> textColors;
     TextTone textTone;
+    std::optional<bool> quickInk;
+    RECT quickBounds{};
+    float quickScale{};
     ULONGLONG nextTextPass = 0;
     ULONGLONG placementLostAt = 0;
     RECT toneBounds{};
@@ -776,7 +959,7 @@ struct Style
         return !textColors.empty();
     }
 
-    void Reset(xaml::FrameworkElement const& item)
+    void Reset(xaml::FrameworkElement const& item, bool preserveQuickTiles = false)
     {
         revealDeadline = 0;
         if (latest && item.ReadLocalValue(property) == latest)
@@ -786,6 +969,7 @@ struct Style
         }
         frost.reset();
         if (selection) selection->Reset();
+        if (!preserveQuickTiles) quickTileIdleFill.reset();
         windowedMenu = false;
         openingClear = false;
         standbyClear = false;
@@ -804,10 +988,21 @@ struct Style
         for (auto const& text : textColors) try { text.Restore(); } catch (...) {}
         textColors.clear();
         textTone = {};
+        quickInk.reset();
+        quickScale = 0;
         toneBounds = {};
         nextTextPass = 0;
         placementLostAt = 0;
         latest = nullptr;
+    }
+
+    void UpdateQuickTiles(xaml::FrameworkElement const& item, bool keepOnly = false, bool transitionPass = false) noexcept
+    {
+        try {
+            if (part != Part::Plate || item.Name() != L"ControlCenterRegion") return;
+            if (!quickTileIdleFill && !keepOnly) quickTileIdleFill = std::make_unique<QuickTileIdleFill>();
+            if (quickTileIdleFill) quickTileIdleFill->Update(item, keepOnly, transitionPass);
+        } catch (...) { quickTileIdleFill.reset(); }
     }
 
     void Paint(bool enabled, Appearance const& appearance, glass_optics::Backdrop const* screen)
@@ -829,10 +1024,11 @@ struct Style
             // the next compositor frame. Disabled/unloaded paths restore it.
             if (!standbyClear)
             {
-                Reset(item);
+                Reset(item, nativeQuickSettings);
                 SetOpeningBrush(item);
                 standbyClear = true;
             }
+            if (nativeQuickSettings) UpdateQuickTiles(item, true);
             return;
         }
         if (!enabled || !visible)
@@ -845,6 +1041,7 @@ struct Style
         if (part == Part::Menu && !latest && !(taskbarMenu && EmptyTaskbarMenu(item)) &&
             !RecognizeMenu(item)) return;
         CoverOpening(item, now);
+        if (nativeQuickSettings) UpdateQuickTiles(item);
         if (part == Part::Menu && taskbarMenu && openingClear && !windowedMenu && EmptyTaskbarMenu(item))
             RecognizeMenu(item); // Preserve the normal windowed bounds once layout is ready.
         PrepareOpening(now);
@@ -884,6 +1081,11 @@ struct Style
         RECT bounds{};
         float scale = 1;
         const auto placement = ScreenBounds(item, bounds, scale, windowedMenu);
+        if (nativeQuickSettings)
+        {
+            quickBounds = bounds;
+            quickScale = placement == Placement::Visible ? scale : 0.f;
+        }
         if (placement != Placement::Visible)
         {
             if (selection) for (auto& entry : selection->items) entry.Hide();
@@ -937,6 +1139,7 @@ struct Style
         }
         const auto tone = textTone.Update(appearance.textTone, brightness, now, !EqualRect(&toneBounds, &bounds));
         toneBounds = bounds;
+        if (nativeQuickSettings) quickInk = tone;
         if (tone || nativeQuickSettings)
         {
             POINT mouse{};
@@ -973,6 +1176,7 @@ struct Style
                         frost->Apply(item, blur, corner);
                     }
                     else frost.reset();
+
                     return;
                 }
             }
@@ -990,9 +1194,99 @@ struct Style
 };
 
 thread_local std::vector<Style> styles;
+
+struct QuickTileTransitionPass
+{
+    bool detailVisible{};
+    unsigned remaining{}, readyEvents{};
+    ULONGLONG due{}, expires{};
+
+    constexpr bool Step(bool visible, ULONGLONG now) noexcept
+    {
+        if (visible != detailVisible)
+        {
+            detailVisible = visible;
+            remaining = 3;
+            readyEvents = 3;
+            due = now;
+            expires = now + 100;
+        }
+        if (!remaining || now < due) return false;
+        if (now > expires) { remaining = 0; return false; }
+        --remaining;
+        due = now + 12;
+        return true;
+    }
+};
+static_assert([] {
+    QuickTileTransitionPass state;
+    return !state.Step(false, 1) && state.Step(true, 10) &&
+        !state.Step(true, 21) && state.Step(true, 22) && state.Step(true, 40) &&
+        !state.Step(true, 60) && state.Step(false, 70) && !state.Step(false, 171);
+}());
+thread_local QuickTileTransitionPass quickTileTransitionPass;
+
+bool IsQuickTileReadyCandidate(std::wstring_view name, std::wstring_view kind) noexcept
+{
+    return GetTickCount64() < quickTileTransitionPass.expires &&
+        quickTileTransitionPass.readyEvents &&
+        kind == L"Windows.UI.Xaml.Controls.ContentPresenter" && name == L"ContentPresenter";
+}
+
+void RefreshQuickTileTransition(xaml::FrameworkElement const& plate, Style& primary) noexcept
+{
+    try {
+        if (!plate.IsLoaded() || plate.Visibility() != xaml::Visibility::Visible) return;
+        const auto root = plate.XamlRoot();
+        if (root && root.IsHostVisible()) primary.UpdateQuickTiles(plate, false, true);
+    } catch (...) {}
+}
+void QueueQuickTileReady(xaml::FrameworkElement const& item)
+{
+    using winrt::Windows::UI::Core::CoreDispatcherPriority;
+    const auto belongsToTile = [](xaml::FrameworkElement const& part) -> xaml::FrameworkElement {
+        const auto parent = media::VisualTreeHelper::GetParent(part).try_as<primitives::ToggleButton>();
+        if (!parent || std::wstring_view(winrt::get_class_name(parent)) != L"QuickActions.AccessibleToggleButton")
+            return nullptr;
+        bool tile = false, l1 = false;
+        auto node = media::VisualTreeHelper::GetParent(parent);
+        for (unsigned i = 0; node && i < 28; ++i, node = media::VisualTreeHelper::GetParent(node))
+            if (auto e = node.try_as<xaml::FrameworkElement>())
+            {
+                if (e.Name() == L"L2Frame" || e.try_as<panes::Frame>()) return nullptr;
+                tile = tile || static_cast<bool>(e.try_as<panes::GridViewItem>());
+                l1 = l1 || (tile && e.Name() == L"L1Grid");
+                if (e.Name() == L"ControlCenterRegion") return l1 ? e : nullptr;
+            }
+        return nullptr;
+    };
+    if (!belongsToTile(item)) return;
+    const auto expires = quickTileTransitionPass.expires;
+    --quickTileTransitionPass.readyEvents;
+    const auto weak = winrt::make_weak(item);
+    // Leave the diagnostics callback before changing a dependency property.
+    (void)item.Dispatcher().RunAsync(CoreDispatcherPriority::High, [weak, expires, belongsToTile]() noexcept {
+        try {
+            if (quickTileTransitionPass.expires != expires || GetTickCount64() >= expires) return;
+            const auto control = weak.get();
+            if (!control || !control.IsLoaded()) return;
+            const auto plate = belongsToTile(control);
+            if (!plate || plate.XamlRoot() != control.XamlRoot()) return;
+            for (auto& entry : styles)
+                if (entry.element.get() == plate)
+                {
+                    RefreshQuickTileTransition(plate, entry);
+                    break;
+                }
+        } catch (...) {}
+    });
+}
+
 thread_local std::vector<winrt::weak_ref<panes::Frame>> quickDetailFrames;
 thread_local std::vector<winrt::weak_ref<panes::ContentControl>> quickDetailTemplateBodies;
 constexpr std::wstring_view quickDetailTemplateBodyName = L"L2PageTemplateContentControl";
+
+#include "QuickTileReturnGate.inl"
 
 bool IsQuickDetailTemplateBody(panes::ContentControl const& body, panes::Page const& page)
 {
@@ -1156,9 +1450,16 @@ struct QuickDetailPresentation
         return main.get() == item && mainFill.applied && item.GetValue(mainFill.property) == mainFill.applied;
     }
 
-    void RestoreMain()
+    void RestoreMain(bool refreshTiles = false)
     {
-        if (auto item = main.get()) mainFill.Restore(item);
+        if (auto item = main.get())
+        {
+            // On an active detail transition validate the main tile defaults before reveal.
+            if (refreshTiles)
+                for (auto& entry : styles)
+                    if (entry.element.get() == item) { RefreshQuickTileTransition(item, entry); break; }
+            mainFill.Restore(item);
+        }
         main = {};
         mainFill = {};
     }
@@ -1255,7 +1556,7 @@ struct QuickDetailPresentation
             }
             if (!detail->standbyClear)
             {
-                RestoreMain();
+                RestoreMain(true);
                 detail->Reset(layer);
                 detail->SetOpeningBrush(layer);
                 detail->standbyClear = true;
@@ -1317,13 +1618,13 @@ struct QuickDetailPresentation
         } catch (...) { radioWriting = false; }
     }
 
-    void Reset()
+    void Reset(bool refreshMainTiles = false)
     {
         StopRadioGuard();
         headerBacking.Restore();
         nextHeaderScan = 0;
         RestoreList();
-        RestoreMain();
+        RestoreMain(refreshMainTiles);
         if (detail) if (auto item = detail->element.get()) detail->Reset(item);
         detail.reset();
         activeFrame = {};
@@ -1667,6 +1968,7 @@ void PaintQuickDetailFills(bool enabled, Appearance const& appearance, glass_opt
             const auto page = frame.Content().try_as<panes::Page>();
             if (!page || !page.IsLoaded() || page.XamlRoot() != frame.XamlRoot() ||
                 page.Visibility() != xaml::Visibility::Visible) continue;
+            quickTileReturnGate.Arm(frame, *primary);
             auto& acrylic = quickDetailAcrylic;
             if (acrylic.page.get() != page)
             {
@@ -1740,7 +2042,7 @@ void PaintQuickDetailFills(bool enabled, Appearance const& appearance, glass_opt
             // A prior lease ended (navigation or native template rebuild).
             // Start a fresh search on re-entry even if the Page object is reused.
             if (quickDetailPresentation.detail) quickDetailAcrylic.InvalidateLayer();
-            quickDetailPresentation.Reset();
+            quickDetailPresentation.Reset(enabled);
         }
     }
     if (!enabled) quickDetailAcrylic = {};
@@ -1753,6 +2055,43 @@ void PaintQuickDetailFills(bool enabled, Appearance const& appearance, glass_opt
         return true;
     });
 }
+
+void PaintQuickSettingsDecoration(bool enabled) noexcept
+{
+    try {
+        if (!enabled) { quickSettingsDecoration.Reset(); return; }
+        const auto detail = quickDetailPresentation.activeFrame.get();
+        Style* primary = nullptr;
+        xaml::FrameworkElement plate{nullptr}, paintRoot{nullptr};
+        if (detail && detail.IsLoaded() && detail.Visibility() == xaml::Visibility::Visible)
+        {
+            primary = FindQuickDetailPrimary(detail);
+            if (primary) { plate = primary->element.get(); paintRoot = detail; }
+        }
+        if (!primary)
+        {
+            for (auto& entry : styles)
+            {
+                const auto item = entry.element.get();
+                if (entry.part != Part::Plate || entry.usePopupAppearance || !item ||
+                    item.Name() != L"ControlCenterRegion" || !item.IsLoaded() ||
+                    item.Visibility() != xaml::Visibility::Visible || !item.XamlRoot() ||
+                    !item.XamlRoot().IsHostVisible() || !entry.latest.try_as<media::ImageBrush>()) continue;
+                if (primary) { quickSettingsDecoration.Reset(); return; }
+                primary = &entry;
+                plate = item;
+            }
+            paintRoot = plate;
+        }
+        if (!plate || !paintRoot) { quickSettingsDecoration.Reset(); return; }
+        if (primary->quickScale <= 0) { quickSettingsDecoration.Hide(); return; }
+        // Reuse the primary's existing visibility/placement pass; do not
+        // enumerate top-level windows again just for the rim.
+        quickSettingsDecoration.Paint(plate, paintRoot, paintRoot != plate, primary->quickInk,
+            primary->quickBounds, primary->quickScale, GetTickCount64());
+    } catch (...) { quickSettingsDecoration.Reset(); }
+}
+
 
 void PrimeStyle(Style& style, xaml::FrameworkElement const& item)
 {
@@ -1787,7 +2126,8 @@ void AddStyle(xaml::FrameworkElement const& item, Part part, bool usePopupAppear
 
 bool Relevant(Host host, std::wstring_view name, std::wstring_view type)
 {
-    return Locate(host, name, type) != Part::None ||
+    return (host == Host::SystemPanels && IsQuickTileReadyCandidate(name, type)) ||
+        Locate(host, name, type) != Part::None ||
         (host == Host::Taskbar && type.ends_with(L".MenuFlyoutItem")) ||
         (host == Host::SystemPanels && (name == L"L2Frame" || name == quickDetailTemplateBodyName ||
             name == radioHeaderName || type == wifiListType));
@@ -1797,6 +2137,11 @@ void Observe(Host host, xaml::FrameworkElement const& item)
 {
     const auto name = item.Name();
     const auto kind = winrt::get_class_name(item);
+    if (host == Host::SystemPanels && IsQuickTileReadyCandidate(name, kind))
+    {
+        QueueQuickTileReady(item);
+        return;
+    }
     if (host == Host::SystemPanels && (name == radioHeaderName || kind == wifiListType))
     {
         QueueRadioDetailPrime(item);
@@ -1882,9 +2227,25 @@ void Update(bool enabled, Appearance const& panel, Appearance const& popup, glas
     for (auto& entry : styles) try
     {
         if (flyout && enabled)
-            if (auto item = entry.element.get(); item && quickDetailPresentation.CoversMain(item)) continue;
+            if (auto item = entry.element.get(); item && quickDetailPresentation.CoversMain(item))
+            {
+                entry.UpdateQuickTiles(item, true);
+                continue;
+            }
         entry.Paint(enabled, entry.usePopupAppearance ? popup : panel, screen);
     } catch (...) {}
-    if (flyout) PaintQuickDetailFills(enabled, panel, screen);
+    if (flyout)
+    {
+        quickTileReturnGate.Maintain(enabled);
+        PaintQuickDetailFills(enabled, panel, screen);
+
+        if (!enabled) quickTileTransitionPass = {};
+        else if (quickTileTransitionPass.Step(quickDetailPresentation.seen, GetTickCount64()))
+            for (auto& entry : styles)
+                if (auto item = entry.element.get(); item && entry.part == Part::Plate &&
+                    item.Name() == L"ControlCenterRegion" && !quickDetailPresentation.CoversMain(item))
+                    RefreshQuickTileTransition(item, entry);
+        PaintQuickSettingsDecoration(enabled);
+    }
 }
 }

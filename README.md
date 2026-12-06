@@ -1,10 +1,10 @@
-# DesktopGlass 2.0.1
+# DesktopGlass 2.0.2
 
 DesktopGlass 是 Windows 11 x64 的托盘应用，为支持的系统菜单和面板提供液态玻璃材质，保留 Windows 原生交互。2.0 重点改善任务栏空白处右键、日历／通知和快速设置的材质呈现；Wi-Fi、蓝牙及本轮实测的其他快速设置详情页通过了视觉复测。
 
 ## 下载与运行
 
-从 [DesktopGlass 2.0.1 发布页](https://github.com/Yichen-Qian/DesktopGlass/releases/tag/v2.0.1) 任选一种：
+从 [DesktopGlass 2.0.2 发布页](https://github.com/Yichen-Qian/DesktopGlass/releases/tag/v2.0.2) 任选一种：
 
 - **Windows 安装包（MSI）**：安装到当前账户的 `%LOCALAPPDATA%\Programs\DesktopGlass`，可从开始菜单启动或从系统设置卸载。升级前请先退出正在运行的 DesktopGlass。
 - **免安装版（ZIP）**：解压到可写文件夹，双击 `DesktopGlass.exe`。
@@ -31,6 +31,12 @@ pwsh -File .\Native\Build-DesktopGlass.ps1 -OutputDirectory .\artifacts\release 
 dotnet tool install wix --version 4.0.6 --tool-path .\artifacts\package-tools
 pwsh -File .\Packaging\Package-DesktopGlass.ps1 -DesktopGlassExe .\artifacts\release\DesktopGlass.exe -OutputDirectory .\artifacts\packages -Wix .\artifacts\package-tools\wix.exe
 ```
+
+## 2.0.2 的改动
+
+- 快速设置补齐磁贴、返回按钮、音量两键和 Wi-Fi／蓝牙列表的玻璃样式与流光，保留原生交互。
+- 拆分控件定位、前景色和流光逻辑，移除运行时临时诊断探针。
+- MSI 与 ZIP 同时附带任务栏 GPU 渲染组件，GPU 不可用时仍可回退。
 
 ## 2.0.1 改动
 

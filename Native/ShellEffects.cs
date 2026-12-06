@@ -21,6 +21,7 @@ internal sealed class ShellEffects : IDisposable
     private readonly System.Threading.Timer frames;
     private readonly SynchronizationContext ui;
     private int frameQueued;
+    private readonly IdleTaskbarFrame idleFrame = new();
     private readonly Dictionary<IntPtr, Entry> active = [];
     private readonly TaskbarBodyEffects taskbarBodies;
     private Task<(ShellWindow Window, ShellControl[] Controls)[]>? query;
@@ -38,7 +39,9 @@ internal sealed class ShellEffects : IDisposable
 
     private void QueueFrame()
     {
-        if (disposed || Interlocked.Exchange(ref frameQueued, 1) != 0) return;
+        if (disposed || Volatile.Read(ref frameQueued) != 0 ||
+            idleFrame.CanSkip(Environment.TickCount64, static () => Cursor.Position) ||
+            Interlocked.Exchange(ref frameQueued, 1) != 0) return;
         try { ui.Post(DrawFrame, null); }
         catch (InvalidOperationException) when (disposed) { }
         catch (System.ComponentModel.InvalidAsynchronousStateException) when (disposed) { }
@@ -46,6 +49,7 @@ internal sealed class ShellEffects : IDisposable
 
     public void InvalidateMaterial()
     {
+        idleFrame.Clear();
         foreach (var entry in active.Values)
         {
             entry.Dirty = true;
@@ -174,6 +178,13 @@ internal sealed class ShellEffects : IDisposable
                 nextWindowScan = now + 1000;
             }
         }
+
+        // A tray overlay, auto-hide transition, or in-flight task keeps the original polling behavior.
+        if (autohideTaskbar is null && query is null && active.Count == 1 &&
+            active.Values.First() is { Window.Surface: Surface.Taskbar, Exposed: true, Dirty: false,
+                PendingRims: null, Layer.HasTaskbarRims: true } idleEntry)
+            idleFrame.Publish(mouse, nextWindowScan, nextControlScan, nextTaskbarBodyScan, idleEntry.NextRimCapture);
+        else idleFrame.Clear();
     }
 
     private static void UpdateTaskbarRims(Entry entry, Appearance appearance, Point cursor, long now, bool refresh)

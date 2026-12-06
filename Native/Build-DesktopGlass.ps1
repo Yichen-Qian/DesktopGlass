@@ -64,10 +64,23 @@ $compileArgs = @('/nologo','/std:c++20','/utf-8','/EHsc','/O2','/MT','/LD','/DNO
     (Join-Path $source 'SearchGlass.cpp'),(Join-Path $source 'BackdropBlur.cpp'),(Join-Path $source 'PopupGlass.cpp'),
     'windowsapp.lib','user32.lib','gdi32.lib','dwmapi.lib','/link',
     "/DEF:$source\StartMaterial.def","/OUT:$component",'/Brepro')
+$gpu = Join-Path $build "DesktopGlass.GpuTaskbar.dll"
 Push-Location -LiteralPath $build
 try {
     & cl.exe @compileArgs
     if ($LASTEXITCODE -ne 0) { throw "Start material build failed ($LASTEXITCODE)." }
+    $gpuSource = Join-Path $PSScriptRoot 'TaskbarGpu'
+    $shader = Get-Content -LiteralPath (Join-Path $gpuSource 'Refraction.hlsl') -Raw
+    if (!$shader -or $shader.Contains(')DG_SHADER"')) { throw 'Invalid GPU shader source.' }
+    $header = 'inline constexpr char ShaderText[] = R"DG_SHADER(' + $shader + ')DG_SHADER";'
+    Set-Content -LiteralPath (Join-Path $build 'ShaderText.generated.h') -Value $header -Encoding utf8
+    $gpuArgs = @('/nologo','/std:c++20','/utf-8','/EHsc','/O2','/MT','/LD',
+        "/I$build",(Join-Path $gpuSource 'TaskbarGpu.cpp'),
+        'd3d11.lib','d3dcompiler.lib','dxgi.lib','dxcore.lib','/link',"/OUT:$gpu",'/Brepro')
+    & cl.exe @gpuArgs
+    if ($LASTEXITCODE -ne 0 -or !(Test-Path -LiteralPath $gpu -PathType Leaf)) {
+        throw "Taskbar GPU build failed ($LASTEXITCODE)."
+    }
     if ($Verify) {
         $testSource = Join-Path (Split-Path -Parent $PSScriptRoot) 'Tests\NativeMaterialTests.cpp'
         & cl.exe /nologo /std:c++20 /EHsc /O2 /MT /DNOMINMAX "/I$build" "/I$source" $testSource GlassOptics.obj windowsapp.lib user32.lib gdi32.lib /Fe:NativeMaterialTests.exe
@@ -87,6 +100,7 @@ if ($LASTEXITCODE -ne 0) { throw "DesktopGlass publish failed ($LASTEXITCODE)." 
 if (!(Test-Path -LiteralPath (Join-Path $release 'DesktopGlass.exe') -PathType Leaf)) {
     throw "Missing published executable in $stage."
 }
+Copy-Item -LiteralPath $gpu -Destination $release
 if (Test-Path -LiteralPath $output) { [IO.Directory]::Delete($output) } # Empty directories only.
 [IO.Directory]::Move($release, $output)
 $temporary = Get-Item -LiteralPath $stage.FullName -Force

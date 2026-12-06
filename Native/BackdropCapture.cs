@@ -13,23 +13,30 @@ internal static class BackdropCapture
 
     public static float? Sample(Rectangle region)
     {
-        if (region.Width is < Columns or > 8192 || region.Height is < Rows or > 2048 ||
-            (long)region.Width * region.Height > 2048L * 2048) return null;
+        if (!CanSample(region)) return null;
         using var image = new Bitmap(region.Width, region.Height, PixelFormat.Format32bppArgb);
         using (var graphics = Graphics.FromImage(image))
             graphics.CopyFromScreen(region.Location, Point.Empty, region.Size);
         return MeasureLuminance(image);
     }
 
-    internal static unsafe float MeasureLuminance(Bitmap image)
+    private static bool CanSample(Rectangle region) =>
+        region.Width is >= Columns and <= 8192 && region.Height is >= Rows and <= 2048 &&
+        (long)region.Width * region.Height <= 2048L * 2048;
+
+    internal static float MeasureLuminance(Bitmap image) =>
+        MeasureLuminance(image, new(Point.Empty, image.Size));
+
+    internal static float MeasureLuminance(Bitmap image, Rectangle region)
     {
         var data = image.LockBits(new(Point.Empty, image.Size), ImageLockMode.ReadOnly, image.PixelFormat);
-        try { return MeasureLuminance(data, (byte*)data.Scan0); }
+        try { return MeasureLuminance(data, region); }
         finally { image.UnlockBits(data); }
     }
 
-    private static unsafe float MeasureLuminance(BitmapData data, byte* pixels)
+    private static unsafe float MeasureLuminance(BitmapData data, Rectangle region)
     {
+        var pixels = (byte*)data.Scan0 + region.Y * data.Stride + region.X * 4;
         // Average equally sized cells; the median in each cell limits the influence of icons and glyphs.
         var total = 0f;
         Span<float> samples = stackalloc float[9];
@@ -39,8 +46,8 @@ internal static class BackdropCapture
             for (var sampleRow = 0; sampleRow < 3; sampleRow++)
             for (var sampleColumn = 0; sampleColumn < 3; sampleColumn++)
             {
-                var y = (2 * (row * 3 + sampleRow) + 1) * data.Height / (Rows * 6);
-                var x = (2 * (column * 3 + sampleColumn) + 1) * data.Width / (Columns * 6);
+                var y = (2 * (row * 3 + sampleRow) + 1) * region.Height / (Rows * 6);
+                var x = (2 * (column * 3 + sampleColumn) + 1) * region.Width / (Columns * 6);
                 var offset = y * data.Stride + x * 4;
                 samples[sampleRow * 3 + sampleColumn] = .2126f * Linear[pixels[offset + 2]] +
                     .7152f * Linear[pixels[offset + 1]] + .0722f * Linear[pixels[offset]];
@@ -51,23 +58,27 @@ internal static class BackdropCapture
         return total / (Columns * Rows);
     }
 
-    public static BackdropFrame? CaptureGlass(ShellWindow panel)
+    public static (BackdropFrame? Frame, float? Luminance) CaptureGlass(ShellWindow panel, bool sampleTone)
     {
         var padding = (int)Math.Ceiling(24 * panel.Scale);
         var region = Rectangle.Intersect(Rectangle.Inflate(panel.Bounds, padding, padding),
             Screen.FromRectangle(panel.Bounds).Bounds);
-        if (!region.Contains(panel.Bounds)) return null;
+        if (!region.Contains(panel.Bounds)) return default;
         var wire = MaterialWire.Current;
         if (region.Width < wire.MinFrameDimension || region.Width > wire.MaxFrameDimension ||
-            region.Height < wire.MinFrameDimension || region.Height > wire.MaxFrameDimension) return null;
+            region.Height < wire.MinFrameDimension || region.Height > wire.MaxFrameDimension) return default;
         using var image = new Bitmap(region.Width, region.Height, PixelFormat.Format32bppArgb);
         using (var graphics = Graphics.FromImage(image))
             graphics.CopyFromScreen(region.Location, Point.Empty, region.Size);
         var bitmap = image.LockBits(new(Point.Empty, region.Size), ImageLockMode.ReadOnly, image.PixelFormat);
         try
         {
-            if (bitmap.Stride != region.Width * 4) return null;
-            return BackdropFrame.FromPixels(region, bitmap.Scan0, bitmap.Stride * bitmap.Height);
+            if (bitmap.Stride != region.Width * 4) return default;
+            // The glass needs padding; automatic text tone must still sample only the panel.
+            var inner = new Rectangle(panel.Bounds.X - region.X, panel.Bounds.Y - region.Y,
+                panel.Bounds.Width, panel.Bounds.Height);
+            float? luminance = sampleTone && CanSample(inner) ? MeasureLuminance(bitmap, inner) : null;
+            return (BackdropFrame.FromPixels(region, bitmap.Scan0, bitmap.Stride * bitmap.Height), luminance);
         }
         finally { image.UnlockBits(bitmap); }
     }
