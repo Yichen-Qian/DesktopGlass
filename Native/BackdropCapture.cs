@@ -1,6 +1,4 @@
 using System.Drawing.Imaging;
-using System.Runtime.InteropServices;
-using System.Buffers.Binary;
 
 namespace DesktopGlass;
 
@@ -49,11 +47,11 @@ internal static class BackdropCapture
             }
             samples.Sort();
             total += samples[4];
-    }
-    return total / (Columns * Rows);
+        }
+        return total / (Columns * Rows);
     }
 
-    public static byte[]? CaptureGlass(ShellWindow panel)
+    public static BackdropFrame? CaptureGlass(ShellWindow panel)
     {
         var padding = (int)Math.Ceiling(24 * panel.Scale);
         var region = Rectangle.Intersect(Rectangle.Inflate(panel.Bounds, padding, padding),
@@ -69,13 +67,7 @@ internal static class BackdropCapture
         try
         {
             if (bitmap.Stride != region.Width * 4) return null;
-            var result = new byte[wire.FrameHeaderBytes + bitmap.Stride * bitmap.Height];
-            BinaryPrimitives.WriteInt32LittleEndian(result.AsSpan(0), region.X);
-            BinaryPrimitives.WriteInt32LittleEndian(result.AsSpan(4), region.Y);
-            BinaryPrimitives.WriteInt32LittleEndian(result.AsSpan(8), region.Width);
-            BinaryPrimitives.WriteInt32LittleEndian(result.AsSpan(12), region.Height);
-            Marshal.Copy(bitmap.Scan0, result, wire.FrameHeaderBytes, result.Length - wire.FrameHeaderBytes);
-            return result;
+            return BackdropFrame.FromPixels(region, bitmap.Scan0, bitmap.Stride * bitmap.Height);
         }
         finally { image.UnlockBits(bitmap); }
     }

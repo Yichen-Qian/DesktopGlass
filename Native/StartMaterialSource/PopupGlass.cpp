@@ -17,8 +17,6 @@
 #include <winrt/Windows.UI.Xaml.Automation.h>
 #include <algorithm>
 #include <cmath>
-#include <cstdio>
-#include <cwchar>
 #include <memory>
 #include <vector>
 
@@ -1020,213 +1018,6 @@ struct DetailFill
 };
 thread_local std::vector<DetailFill> detailFills;
 
-// Numeric states only: no UI text, device names, or screenshots.
-enum DetailTraceBit : unsigned
-{
-    Ran = 1, Enabled = 2, FrameKnown = 4, FrameVisible = 8,
-    PlateKnown = 16, SameRoot = 32, PlateOwnedImage = 64, CoversFrame = 128,
-    PageReady = 256, TemplateKnown = 512, TemplateFits = 1024, DirectBodyFits = 2048,
-    EligibleFill = 4096, EffectiveClear = 8192, NoBrush = 16384,
-    NeutralFill = 32768, AcrylicFill = 65536, OtherFill = 131072,
-    RestoreAttempt = 262144, ReadFailure = 524288, LocalClearOnly = 1048576,
-    WarmDetailHeld = 2097152, FreshDetailSearch = 4194304, DetailLayerFound = 8388608,
-    EarlyRadioIdentified = 16777216, EarlyRadioClear = 33554432,
-    RadioBackdropReapplied = 67108864, EarlyRadioHeader = 134217728, EarlyRadioList = 268435456
-};
-// Use ShellExperienceHost's own package temp, not cross-process
-// window writes. The request is short-lived even if its collector exits early.
-struct DetailTrace
-{
-    struct Channel
-    {
-        wchar_t request[MAX_PATH]{}, output[MAX_PATH]{};
-        ULONGLONG nextProbe{};
-        unsigned last{};
-        bool armed{};
-        Channel() noexcept
-        {
-            wchar_t profile[MAX_PATH]{};
-            const auto n = GetEnvironmentVariableW(L"USERPROFILE", profile, MAX_PATH);
-            if (!n || n >= MAX_PATH) return;
-            constexpr auto location = L"%ls\\AppData\\Local\\Packages\\Microsoft.Windows.ShellExperienceHost_cw5n1h2txyewy\\AC\\Temp\\DesktopGlass-DetailTrace-%lu.%ls";
-            const auto pid = GetCurrentProcessId();
-            if (_snwprintf_s(request, MAX_PATH, _TRUNCATE, location, profile, pid, L"request") < 0 ||
-                _snwprintf_s(output, MAX_PATH, _TRUNCATE, location, profile, pid, L"tsv") < 0)
-                request[0] = output[0] = 0;
-        }
-
-        void PollRequest() noexcept
-        {
-            if (!request[0]) return;
-            const auto now = GetTickCount64();
-            if (now < nextProbe) return;
-            nextProbe = now + 250;
-            WIN32_FILE_ATTRIBUTE_DATA marker{};
-            FILETIME clock{};
-            GetSystemTimeAsFileTime(&clock);
-            const auto ticks = [](FILETIME const& t) {
-                return (static_cast<ULONGLONG>(t.dwHighDateTime) << 32) | t.dwLowDateTime;
-            };
-            const auto current = ticks(clock);
-            const bool found = GetFileAttributesExW(request, GetFileExInfoStandard, &marker) &&
-                !(marker.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT));
-            const auto requested = ticks(marker.ftLastWriteTime);
-            armed = found && requested <= current && current - requested < 95ULL * 10000000;
-            if (!armed) last = 0;
-        }
-
-        bool Append(char const* line, DWORD length) noexcept
-        {
-            if (!armed || !length) return false;
-            const auto file = CreateFileW(output, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE |
-                FILE_SHARE_DELETE, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
-            if (file == INVALID_HANDLE_VALUE) { nextProbe = GetTickCount64() + 1000; armed = false; return false; }
-            BY_HANDLE_FILE_INFORMATION info{};
-            DWORD written{};
-            const auto ok = GetFileInformationByHandle(file, &info) &&
-                !(info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) &&
-                !info.nFileSizeHigh && length <= 65536 && info.nFileSizeLow <= 65536 - length &&
-                WriteFile(file, line, length, &written, nullptr) && written == length;
-            if (!ok) { nextProbe = GetTickCount64() + 1000; armed = false; }
-            CloseHandle(file);
-            return ok;
-        }
-
-        void Report(unsigned bits) noexcept
-        {
-            if (!armed || bits == last) return;
-            char line[96]{};
-            const auto n = sprintf_s(line, "%llu\t%lu\t%07x\r\n",
-                GetTickCount64(), GetCurrentThreadId(), bits);
-            if (n > 0 && Append(line, static_cast<DWORD>(n))) last = bits;
-        }
-    };
-
-    static Channel& Local() noexcept { static thread_local Channel channel; return channel; }
-    Channel& channel{Local()};
-    bool armed{};
-    unsigned bits = DetailTraceBit::Ran;
-    DetailTrace() noexcept { channel.PollRequest(); armed = channel.armed; }
-    void Mark(DetailTraceBit bit) noexcept { if (armed) bits |= bit; }
-    ~DetailTrace() noexcept { if (armed) channel.Report(bits); }
-};
-
-// A small read-only snapshot of large background-bearing visuals, not the
-// Wi-Fi/device list. The output has structural types, not names or labels.
-void TraceQuickDetailLayers(DetailTrace& trace, panes::Frame const& frame, panes::Page const& page)
-{
-    if (!trace.armed) return;
-    thread_local winrt::weak_ref<panes::Page> pending, reported;
-    thread_local ULONGLONG stableAt{}, lastSnapshot{};
-    const auto now = GetTickCount64();
-    if (pending.get() != page) { pending = winrt::make_weak(page); stableAt = now + 180; return; }
-    if (now < stableAt || (reported.get() == page && now - lastSnapshot < 12000)) return;
-    if (page.ActualWidth() < 32 || page.ActualHeight() < 24) return;
-    reported = winrt::make_weak(page);
-    lastSnapshot = now;
-
-    const auto root = page.XamlRoot();
-    const auto w = page.ActualWidth(), h = page.ActualHeight();
-    unsigned lines = 0;
-    const auto safeType = [](winrt::hstring const& type, char (&out)[96]) {
-        unsigned n = 0;
-        for (auto c : type)
-        {
-            if (n >= 95 || !((c >= L'A' && c <= L'Z') || (c >= L'a' && c <= L'z') ||
-                (c >= L'0' && c <= L'9') || c == L'.' || c == L'_')) break;
-            out[n++] = static_cast<char>(c);
-        }
-        if (!n) out[n++] = '?';
-        out[n] = 0;
-    };
-    const auto log = [&](xaml::FrameworkElement const& item, char const* kind, unsigned depth, bool force,
-                         bool templateMatches = false) {
-        if (lines >= 32 || !trace.channel.armed) return;
-        const bool sameRoot = item.XamlRoot() == root;
-        const bool visible = item.Visibility() == xaml::Visibility::Visible && item.Opacity() > .05;
-        const auto width = item.ActualWidth(), height = item.ActualHeight();
-        const bool header = width >= w * .85 && height >= h * .06 && height <= h * .18;
-        if (!force && (!sameRoot || !visible || width < w * .58 || (height < h * .55 && !header))) return;
-        bool overlaps = false;
-        if (sameRoot && visible)
-        {
-            try
-            {
-                const auto r = item.TransformToVisual(page).TransformBounds({0.f, 0.f,
-                    static_cast<float>(width), static_cast<float>(height)});
-                const auto overlapX = std::min(static_cast<double>(r.X + r.Width), w) - std::max(static_cast<double>(r.X), 0.);
-                const auto overlapY = std::min(static_cast<double>(r.Y + r.Height), h) - std::max(static_cast<double>(r.Y), 0.);
-                overlaps = overlapX >= w * .58 && (overlapY >= h * .55 ||
-                    (header && overlapX >= w * .85 && std::abs(r.Y) <= 6.f && overlapY >= height * .9));
-            } catch (...) { trace.Mark(DetailTraceBit::ReadFailure); }
-        }
-        if (!force && !overlaps) return;
-        const char* slot = "none";
-        xaml::DependencyProperty property{nullptr};
-        if (item.try_as<panes::Panel>()) { property = panes::Panel::BackgroundProperty(); slot = "background"; }
-        else if (item.try_as<panes::Border>()) { property = panes::Border::BackgroundProperty(); slot = "background"; }
-        else if (item.try_as<panes::ContentPresenter>()) { property = panes::ContentPresenter::BackgroundProperty(); slot = "background"; }
-        else if (item.try_as<panes::Control>()) { property = panes::Control::BackgroundProperty(); slot = "background"; }
-        else if (item.try_as<winrt::Windows::UI::Xaml::Shapes::Rectangle>())
-        { property = winrt::Windows::UI::Xaml::Shapes::Shape::FillProperty(); slot = "fill"; }
-        const auto value = property ? item.GetValue(property) : winrt::Windows::Foundation::IInspectable{nullptr};
-        if (!force && !value) return;
-        char node[96]{}, brush[96]{'n','o','n','e'};
-        safeType(winrt::get_class_name(item), node);
-        if (value) { brush[0] = 0; safeType(winrt::get_class_name(value), brush); }
-        int alpha = -1, opacity = -1;
-        if (const auto solid = value.try_as<media::SolidColorBrush>()) alpha = solid.Color().A;
-        if (const auto b = value.try_as<media::Brush>()) opacity = static_cast<int>(std::lround(b.Opacity() * 100));
-        const auto pct = [](double a, double b) {
-            return std::isfinite(a) ? static_cast<int>(std::lround(std::clamp(100. * a / b, 0., 999.))) : 0;
-        };
-        char line[384]{};
-        const auto length = sprintf_s(line, "N\t%llu\t%lu\t%s\t%u\t%s\t%s\t%s\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\r\n",
-            now, GetCurrentThreadId(), kind, depth, node, slot, brush, alpha, opacity,
-            pct(width, w), pct(height, h), static_cast<int>(sameRoot), static_cast<int>(visible),
-            static_cast<int>(overlaps), static_cast<int>(templateMatches));
-        if (length > 0 && trace.channel.Append(line, static_cast<DWORD>(length))) ++lines;
-    };
-
-    log(frame, "frame", 0, true);
-    log(page, "page", 0, true);
-    if (auto content = page.Content().try_as<xaml::FrameworkElement>())
-        log(content, "body", 0, true);
-    // Inspect only immediate page-sized siblings of the frame. A sibling
-    // may cover the page even when all backgrounds inside it are null.
-    if (auto parent = media::VisualTreeHelper::GetParent(frame))
-    {
-        const auto count = std::min(12, media::VisualTreeHelper::GetChildrenCount(parent));
-        for (int i = 0; i < count; ++i)
-            if (auto sibling = media::VisualTreeHelper::GetChild(parent, i).try_as<xaml::FrameworkElement>();
-                sibling && sibling != frame)
-                log(sibling, "sibling", 0, false);
-    }
-    for (auto const& known : quickDetailTemplateBodies)
-    {
-        if (lines >= 8) break;
-        if (auto item = known.get())
-            log(item, "template", 0, true, IsQuickDetailTemplateBody(item, page));
-    }
-    // Include the list's own scrolling template, not its data items.
-    unsigned remaining = 96;
-    const auto visit = [&](auto&& self, xaml::DependencyObject const& node, unsigned depth) -> void {
-        if (!remaining || !node || depth > 12 || lines >= 32) return;
-        --remaining;
-        if (auto item = node.try_as<xaml::FrameworkElement>())
-        {
-            if (item.Visibility() != xaml::Visibility::Visible || item.Opacity() <= .05) return;
-            if (depth) log(item, "visual", depth, false);
-            if (item.try_as<panes::ItemsPresenter>() || item.try_as<panes::ListViewItem>() ||
-                item.try_as<primitives::ButtonBase>() || item.try_as<panes::ToggleSwitch>()) return;
-        }
-        const auto count = std::min(12, media::VisualTreeHelper::GetChildrenCount(node));
-        for (int i = 0; i < count && remaining && lines < 32; ++i)
-            self(self, media::VisualTreeHelper::GetChild(node, i), depth + 1);
-    };
-    visit(visit, frame, 0);
-}
-
 // Wi-Fi trace: one A64 border at depth 8, 100% wide and 78% tall.
 // Require it to sit three visual levels under the known depth-5 glass Grid.
 bool MatchesQuickDetailListBacking(xaml::FrameworkElement const& border, panes::Grid const& layer)
@@ -1432,7 +1223,7 @@ struct QuickDetailPresentation
             headerBacking.Clear(header, property);
     }
 
-    bool KeepDetailOnMiss(DetailTrace& trace)
+    bool KeepDetailOnMiss()
     {
         // Never carry a lease into another page or across a detached tree.
         if (!detail || !detail->latest) return false;
@@ -1460,7 +1251,6 @@ struct QuickDetailPresentation
             {
                 // This page never owns a second optical frame. Its clear
                 // backplate may stay prepared while the same tree is hidden.
-                trace.Mark(DetailTraceBit::WarmDetailHeld);
                 return true;
             }
             if (!detail->standbyClear)
@@ -1471,7 +1261,6 @@ struct QuickDetailPresentation
                 detail->standbyClear = true;
             }
             warmDeadline = 0;
-            trace.Mark(DetailTraceBit::WarmDetailHeld);
             return true;
         }
 
@@ -1479,7 +1268,6 @@ struct QuickDetailPresentation
         {
             if (!warmDeadline) warmDeadline = now + 350;
             if (now >= warmDeadline) return false;
-            trace.Mark(DetailTraceBit::WarmDetailHeld);
             return true;
         }
         // A short visible geometry transition should not restore Acrylic.
@@ -1526,11 +1314,6 @@ struct QuickDetailPresentation
             radioWriting = true;
             detail->SetOpeningBrush(layer);
             radioWriting = false;
-            if (layer.GetValue(detail->property) == detail->latest)
-            {
-                DetailTrace trace;
-                trace.Mark(DetailTraceBit::RadioBackdropReapplied);
-            }
         } catch (...) { radioWriting = false; }
     }
 
@@ -1552,7 +1335,7 @@ struct QuickDetailPresentation
 
     bool PrimeRadio(panes::Grid const& layer, panes::ContentPresenter const& heading,
         panes::Frame const& frame, panes::Page const& page, Style const& primary,
-        xaml::FrameworkElement const& plate, DetailTrace& trace)
+        xaml::FrameworkElement const& plate)
     {
         // This fast path never disables or replaces the primary glass.
         // Start with the identical A3 opening brush used by the normal path.
@@ -1586,16 +1369,11 @@ struct QuickDetailPresentation
         // Clear independently-painted neutral chrome in the same dispatch
         // as the full background, not on the following paint timer.
         headerBacking.Clear(heading, panes::ContentPresenter::BackgroundProperty());
-        if (headerBacking.paint.owned &&
-            heading.GetValue(headerBacking.paint.property) == headerBacking.paint.applied)
-            trace.Mark(DetailTraceBit::EarlyRadioHeader);
 
         // The list still requires its measured geometry; when the viewport
         // is not arranged yet, allow the very next regular pass to retry.
         ClearListBacking(layer);
-        if (listBorder.paint.owned || (listScroll.paint.owned && listScrollGrid.paint.owned))
-            trace.Mark(DetailTraceBit::EarlyRadioList);
-        else
+        if (!listBorder.paint.owned && !(listScroll.paint.owned && listScrollGrid.paint.owned))
         {
             nextListScan = 0;
             listScans = 0;
@@ -1657,26 +1435,22 @@ struct QuickDetailPresentation
 };
 thread_local QuickDetailPresentation quickDetailPresentation;
 
-Style* FindQuickDetailPrimary(xaml::FrameworkElement const& frame, DetailTrace& trace)
+Style* FindQuickDetailPrimary(xaml::FrameworkElement const& frame)
 {
     const auto root = frame.XamlRoot();
     if (!root || !root.IsHostVisible() || !frame.IsLoaded() ||
         frame.Visibility() != xaml::Visibility::Visible ||
         frame.ActualWidth() < 32 || frame.ActualHeight() < 24) return nullptr;
 
-    trace.Mark(DetailTraceBit::FrameVisible);
     for (auto& entry : styles)
     {
         if (entry.part != Part::Plate) continue;
-        if (!trace.armed && !entry.latest.try_as<media::ImageBrush>()) continue;
+        if (!entry.latest.try_as<media::ImageBrush>()) continue;
         const auto plate = entry.element.get();
         if (!plate || plate.Name() != L"ControlCenterRegion") continue;
-        trace.Mark(DetailTraceBit::PlateKnown);
         if (plate.XamlRoot() != root) continue;
-        trace.Mark(DetailTraceBit::SameRoot);
         if (plate.Visibility() != xaml::Visibility::Visible ||
             !entry.latest.try_as<media::ImageBrush>() || (plate.GetValue(entry.property) != entry.latest && !quickDetailPresentation.CoversMain(plate))) continue;
-        trace.Mark(DetailTraceBit::PlateOwnedImage);
 
         const auto bounds = frame.TransformToVisual(plate).TransformBounds({0.f, 0.f,
             static_cast<float>(frame.ActualWidth()), static_cast<float>(frame.ActualHeight())});
@@ -1686,7 +1460,6 @@ Style* FindQuickDetailPrimary(xaml::FrameworkElement const& frame, DetailTrace& 
             bounds.X + bounds.Width <= plate.ActualWidth() + tolerance &&
             bounds.Y + bounds.Height <= plate.ActualHeight() + tolerance)
         {
-            trace.Mark(DetailTraceBit::CoversFrame);
             return &entry;
         }
     }
@@ -1771,7 +1544,6 @@ bool IsKnownRadioDataContext(winrt::Windows::Foundation::IInspectable const& con
 
 void TryPrimeRadioDetail(xaml::FrameworkElement const& seed)
 {
-    DetailTrace trace;
     const auto relay = shell_host::FindRelay();
     if (!relay || shell_host::GetMode(relay) == shell_host::Mode::System) return;
 
@@ -1832,7 +1604,6 @@ void TryPrimeRadioDetail(xaml::FrameworkElement const& seed)
             frame = item;
         }
     if (!frame) return;
-    trace.Mark(DetailTraceBit::EarlyRadioIdentified);
     for (auto& primary : styles)
     {
         if (primary.part != Part::Plate) continue;
@@ -1842,12 +1613,11 @@ void TryPrimeRadioDetail(xaml::FrameworkElement const& seed)
         const auto image = primary.latest.try_as<media::ImageBrush>();
         if (!image || !image.ImageSource() ||
             (plate.GetValue(primary.property) != image && !quickDetailPresentation.CoversMain(plate))) continue;
-        if (quickDetailPresentation.PrimeRadio(layer, heading, frame, page, primary, plate, trace))
+        if (quickDetailPresentation.PrimeRadio(layer, heading, frame, page, primary, plate))
         {
             quickDetailAcrylic = {};
             quickDetailAcrylic.page = winrt::make_weak(page);
             quickDetailAcrylic.layer = winrt::make_weak(layer);
-            trace.Mark(DetailTraceBit::EarlyRadioClear);
         }
         return;
     }
@@ -1865,12 +1635,8 @@ void QueueRadioDetailPrime(xaml::FrameworkElement const& seed)
 
 void PaintQuickDetailFills(bool enabled, Appearance const& appearance, glass_optics::Backdrop const* screen)
 {
-    DetailTrace trace;
-    if (enabled) trace.Mark(DetailTraceBit::Enabled);
     std::erase_if(quickDetailFrames, [](auto const& frame) { return !frame.get(); });
     std::erase_if(quickDetailTemplateBodies, [](auto const& body) { return !body.get(); });
-    if (!quickDetailFrames.empty()) trace.Mark(DetailTraceBit::FrameKnown);
-    if (!quickDetailTemplateBodies.empty()) trace.Mark(DetailTraceBit::TemplateKnown);
     quickDetailPresentation.seen = false;
     if (quickDetailFrames.empty() && detailFills.empty() && !quickDetailPresentation.detail) return;
     for (auto& entry : detailFills) entry.seen = false;
@@ -1884,11 +1650,7 @@ void PaintQuickDetailFills(bool enabled, Appearance const& appearance, glass_opt
             const bool neutral = NeutralBrush(value);
             const bool acrylic = !neutral && static_cast<bool>(value.try_as<media::AcrylicBrush>());
             const bool alreadyOurs = found != detailFills.end() && value == found->paint.applied;
-            if (!alreadyOurs)
-                trace.Mark(!value ? DetailTraceBit::NoBrush : neutral ? DetailTraceBit::NeutralFill :
-                    acrylic ? DetailTraceBit::AcrylicFill : DetailTraceBit::OtherFill);
             if (!neutral && !acrylic && !alreadyOurs) return;
-            trace.Mark(DetailTraceBit::EligibleFill);
             if (found == detailFills.end())
             {
                 detailFills.push_back({winrt::make_weak(item), {property, nullptr, media::SolidColorBrush({0,0,0,0})}});
@@ -1896,23 +1658,15 @@ void PaintQuickDetailFills(bool enabled, Appearance const& appearance, glass_opt
             }
             found->paint.Set(item);
             found->seen = true;
-            if (trace.armed)
-            {
-                if (item.GetValue(property) == found->paint.applied) trace.Mark(DetailTraceBit::EffectiveClear);
-                else if (item.ReadLocalValue(property) == found->paint.applied) trace.Mark(DetailTraceBit::LocalClearOnly);
-            }
         };
         for (auto const& entry : quickDetailFrames) try
         {
             const auto frame = entry.get();
-            auto* primary = frame ? FindQuickDetailPrimary(frame, trace) : nullptr;
+            auto* primary = frame ? FindQuickDetailPrimary(frame) : nullptr;
             if (!primary) continue;
             const auto page = frame.Content().try_as<panes::Page>();
             if (!page || !page.IsLoaded() || page.XamlRoot() != frame.XamlRoot() ||
                 page.Visibility() != xaml::Visibility::Visible) continue;
-            trace.Mark(DetailTraceBit::PageReady);
-            if (trace.armed) try { TraceQuickDetailLayers(trace, frame, page); }
-                catch (...) { trace.Mark(DetailTraceBit::ReadFailure); }
             auto& acrylic = quickDetailAcrylic;
             if (acrylic.page.get() != page)
             {
@@ -1949,13 +1703,11 @@ void PaintQuickDetailFills(bool enabled, Appearance const& appearance, glass_opt
             const auto now = GetTickCount64();
             if (!layer && !acrylic.layer.get() && now >= acrylic.retryAt)
             {
-                if (!acrylic.openingScans) trace.Mark(DetailTraceBit::FreshDetailSearch);
                 acrylic.retryAt = now + (acrylic.openingScans < 3 ? 32 : 350);
                 if (acrylic.openingScans < 3) ++acrylic.openingScans;
                 layer = FindQuickDetailAcrylic(page);
                 if (layer)
                 {
-                    trace.Mark(DetailTraceBit::DetailLayerFound);
                     acrylic.layer = winrt::make_weak(layer);
                 }
             }
@@ -1967,24 +1719,22 @@ void PaintQuickDetailFills(bool enabled, Appearance const& appearance, glass_opt
             {
                 if (auto body = known.get(); body && IsQuickDetailTemplateBody(body, page))
                 {
-                    trace.Mark(DetailTraceBit::TemplateFits);
                     clear(body, panes::Control::BackgroundProperty());
                 }
-            } catch (...) { trace.Mark(DetailTraceBit::ReadFailure); }
+            } catch (...) {}
             auto body = page.Content().try_as<xaml::FrameworkElement>();
             if (!body || body.XamlRoot() != frame.XamlRoot() ||
                 body.ActualWidth() < page.ActualWidth() * .90 ||
                 body.ActualHeight() < page.ActualHeight() * .90) continue;
-            trace.Mark(DetailTraceBit::DirectBodyFits);
             if (layer && body == layer) continue;
             if (body.try_as<panes::Grid>()) clear(body, panes::Panel::BackgroundProperty());
             else if (body.try_as<panes::Border>()) clear(body, panes::Border::BackgroundProperty());
-        } catch (...) { trace.Mark(DetailTraceBit::ReadFailure); } // Fail open.
+        } catch (...) {} // Fail open.
     }
     if (!quickDetailPresentation.seen)
     {
         bool hold = false;
-        if (enabled) try { hold = quickDetailPresentation.KeepDetailOnMiss(trace); } catch (...) {}
+        if (enabled) try { hold = quickDetailPresentation.KeepDetailOnMiss(); } catch (...) {}
         if (!hold)
         {
             // A prior lease ended (navigation or native template rebuild).
@@ -1998,9 +1748,8 @@ void PaintQuickDetailFills(bool enabled, Appearance const& appearance, glass_opt
         if (entry.seen) return false;
         if (auto item = entry.element.get()) try
         {
-            trace.Mark(DetailTraceBit::RestoreAttempt);
             entry.paint.Restore(item);
-        } catch (...) { trace.Mark(DetailTraceBit::ReadFailure); return false; }
+        } catch (...) { return false; }
         return true;
     });
 }

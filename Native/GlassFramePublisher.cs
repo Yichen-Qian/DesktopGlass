@@ -11,7 +11,7 @@ internal sealed class GlassFramePublisher(string packageFamily)
     private string? glassMappingPath;
     private int glassSequence;
 
-    public int Publish(byte[] frame)
+    public int Publish(ReadOnlySpan<byte> frame)
     {
         var wire = MaterialWire.Current;
         if (frame.Length < wire.FrameHeaderBytes || frame.Length > wire.MaxFrameBytes)
@@ -53,14 +53,14 @@ internal sealed class GlassFramePublisher(string packageFamily)
         return frame.Length;
     }
 
-    internal static void WriteFrame(IntPtr glassView, byte[] frame, ref int glassSequence)
+    internal static unsafe void WriteFrame(IntPtr glassView, ReadOnlySpan<byte> frame, ref int glassSequence)
     {
         // A restarted publisher may be attaching a view that the native reader already saw.
         if (glassSequence == 0) glassSequence = Marshal.ReadInt32(glassView) & ~1;
         Marshal.WriteInt32(glassView, unchecked(++glassSequence));
         Thread.MemoryBarrier();
         Marshal.WriteInt32(glassView, 4, frame.Length);
-        Marshal.Copy(frame, 0, glassView + MaterialWire.Current.MapHeaderBytes, frame.Length);
+        frame.CopyTo(new Span<byte>((void*)(glassView + MaterialWire.Current.MapHeaderBytes), frame.Length));
         Thread.MemoryBarrier();
         Marshal.WriteInt32(glassView, unchecked(++glassSequence));
     }

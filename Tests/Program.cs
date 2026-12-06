@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Buffers.Binary;
 using System.ComponentModel;
 using System.Diagnostics;
@@ -10,12 +11,14 @@ CheckPanelSampling();
 CheckWidgetCaptureGeneration();
 CheckComponentIsolation();
 CheckFramePublication();
+CheckBackdropFrameOwnership();
 CheckTargetMap();
 CheckLuminance();
 Console.WriteLine("Panel observation, widget capture generation, component isolation, protocol revision, frame publication, target map and luminance: OK");
 
 if (args.Contains("--benchmark"))
 {
+    MeasureBackdropBufferAllocation();
     foreach (var size in new[] { new Size(1000, 900), new Size(2048, 2048) })
     {
         using var image = MakeSample(size);
@@ -27,7 +30,7 @@ if (args.Contains("--benchmark"))
 static void CheckPanelSampling()
 {
     var panel = new ShellWindow((IntPtr)1, Surface.Start, new(32, 32, 160, 120), 1, "test");
-    var frame = new byte[] { 1, 2, 3 };
+    using var frame = BackdropFrame.Rent(MaterialWire.Current.FrameHeaderBytes);
     var noTone = PanelObservation.Read(panel, true, _ => throw new Win32Exception(5), _ => frame);
     Require(noTone.Panel == panel && noTone.Luminance is null && noTone.Glass == frame && noTone.CaptureFailed);
     var noFrame = PanelObservation.Read(panel, true, _ => .25f, _ => throw new ExternalException("GDI test failure"));
@@ -35,6 +38,87 @@ static void CheckPanelSampling()
     var covered = PanelObservation.Read(panel, false, _ => throw new InvalidOperationException(), _ => throw new InvalidOperationException());
     Require(covered.Panel == panel && covered.Glass is null && !covered.CaptureFailed);
     Require(PanelObservation.Read(null, false, null, null).Panel is null);
+}
+
+static void CheckBackdropFrameOwnership()
+{
+    var pool = new CountingFramePool();
+    var length = MaterialWire.Current.FrameHeaderBytes + 64;
+    var frame = BackdropFrame.Rent(length, pool);
+    Require(frame.Bytes.Length == length && pool.Rents == 1 && pool.Returns == 0);
+    frame.WritableBytes.Fill(0x35);
+    var memory = Marshal.AllocHGlobal(MaterialWire.Current.MapHeaderBytes + length + 1);
+    try
+    {
+        Marshal.WriteInt32(memory, 0);
+        Marshal.WriteByte(memory, MaterialWire.Current.MapHeaderBytes + length, 0x77);
+        var sequence = 0;
+        GlassFramePublisher.WriteFrame(memory, frame.Bytes, ref sequence);
+        Require(Marshal.ReadInt32(memory, 4) == length);
+        Require(Marshal.ReadByte(memory, MaterialWire.Current.MapHeaderBytes + length - 1) == 0x35);
+        Require(Marshal.ReadByte(memory, MaterialWire.Current.MapHeaderBytes + length) == 0x77);
+    }
+    finally { Marshal.FreeHGlobal(memory); }
+
+    var finishing = new TaskCompletionSource<PanelObservation>(TaskCreationOptions.RunContinuationsAsynchronously);
+    var cleanup = PanelObservation.DisposeDiscarded(finishing.Task);
+    finishing.SetResult(new(null, null, frame, false));
+    cleanup.GetAwaiter().GetResult();
+    frame.Dispose(); // Duplicate release is harmless.
+    Require(pool.Returns == 1);
+    try
+    {
+        _ = frame.Bytes.Length;
+        throw new InvalidOperationException("Disposed frame remains readable.");
+    }
+    catch (ObjectDisposedException) {}
+
+    using (var completed = new PanelObservation(null, null, BackdropFrame.Rent(length, pool), false))
+        Require(completed.Glass!.Bytes.Length == length);
+    Require(pool.Rents == 2 && pool.Returns == 2);
+    PanelObservation.DisposeDiscarded(Task.FromCanceled<PanelObservation>(new CancellationToken(true)))
+        .GetAwaiter().GetResult();
+    Require(pool.Returns == 2);
+
+    var src = Marshal.AllocHGlobal(4);
+    try
+    {
+        Marshal.WriteInt32(src, 0x40302010);
+        using var encoded = BackdropFrame.FromPixels(new Rectangle(-28, 7, 1, 1), src, 4);
+        var bytes = encoded.Bytes;
+        Require(BinaryPrimitives.ReadInt32LittleEndian(bytes) == -28);
+        Require(BinaryPrimitives.ReadInt32LittleEndian(bytes[4..]) == 7);
+        Require(BinaryPrimitives.ReadInt32LittleEndian(bytes[8..]) == 1);
+        Require(BinaryPrimitives.ReadInt32LittleEndian(bytes[12..]) == 1);
+        Require(bytes[MaterialWire.Current.FrameHeaderBytes..].SequenceEqual(new byte[] { 0x10, 0x20, 0x30, 0x40 }));
+    }
+    finally { Marshal.FreeHGlobal(src); }
+    Console.WriteLine("Backdrop frame: exact wire bytes, bounded copy, consumed/discarded lease ownership: OK");
+}
+
+static void MeasureBackdropBufferAllocation()
+{
+    const int count = 80, frameBytes = 1_048_576;
+    static void NewBuffer()
+    {
+        var bytes = new byte[frameBytes];
+        bytes[^1] = 1;
+        GC.KeepAlive(bytes);
+    }
+    static void RentBuffer()
+    {
+        using var frame = BackdropFrame.Rent(frameBytes);
+        frame.WritableBytes[^1] = 1;
+    }
+    NewBuffer();
+    RentBuffer();
+    var start = GC.GetAllocatedBytesForCurrentThread();
+    for (var i = 0; i < count; i++) NewBuffer();
+    var allocated = GC.GetAllocatedBytesForCurrentThread() - start;
+    start = GC.GetAllocatedBytesForCurrentThread();
+    for (var i = 0; i < count; i++) RentBuffer();
+    var pooled = GC.GetAllocatedBytesForCurrentThread() - start;
+    Console.WriteLine($"Backdrop buffer only ({count} x {frameBytes} bytes): new={allocated} B, pooled={pooled} B managed allocation (warm)");
 }
 
 static void CheckWidgetCaptureGeneration()
@@ -181,4 +265,19 @@ internal static class BaselineTransfer
         var s = value / 255f;
         return s <= .04045f ? s / 12.92f : MathF.Pow((s + .055f) / 1.055f, 2.4f);
     }).ToArray();
+}
+
+
+sealed class CountingFramePool : ArrayPool<byte>
+{
+    public int Rents { get; private set; }
+    public int Returns { get; private set; }
+
+    public override byte[] Rent(int minimumLength)
+    {
+        Rents++;
+        return new byte[minimumLength + 17];
+    }
+
+    public override void Return(byte[] array, bool clearArray = false) => Returns++;
 }

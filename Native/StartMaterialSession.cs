@@ -99,7 +99,7 @@ internal sealed class StartMaterialSession : NativeWindow, IDisposable
             connected.Dispose();
             connected = null;
             panelBounds = null;
-            if (readingPanel is { } previous) ObserveDiscarded(previous, "panel discovery");
+            if (readingPanel is { } previous) _ = PanelObservation.DisposeDiscarded(previous);
             readingPanel = null;
             nextPanelRead = 0;
         }
@@ -112,7 +112,11 @@ internal sealed class StartMaterialSession : NativeWindow, IDisposable
         if (readingPanel is { IsCompleted: true } observed)
         {
             readingPanel = null;
-            if (observed.IsCompletedSuccessfully) ApplyObservation(observed.Result);
+            if (observed.IsCompletedSuccessfully)
+            {
+                using var result = observed.Result;
+                ApplyObservation(result);
+            }
             else
             {
                 if (observed.Exception is { } error)
@@ -155,7 +159,7 @@ internal sealed class StartMaterialSession : NativeWindow, IDisposable
         }
         if (!taskbar && bounds.HasValue && frame is not null)
         {
-            var status = glassFrames.Publish(frame);
+            var status = glassFrames.Publish(frame.Bytes);
             if (status != 0) Set("GlassTransport", status);
         }
     }
@@ -226,7 +230,7 @@ internal sealed class StartMaterialSession : NativeWindow, IDisposable
             DestroyHandle();
         }
         connected?.Dispose();
-        if (readingPanel is { } reading) ObserveDiscarded(reading, "panel discovery");
+        if (readingPanel is { } reading) _ = PanelObservation.DisposeDiscarded(reading);
         if (connecting is { } pending)
             _ = pending.ContinueWith(task =>
             {
@@ -235,10 +239,6 @@ internal sealed class StartMaterialSession : NativeWindow, IDisposable
                     Trace.TraceWarning($"DesktopGlass discarded connection: {error.GetBaseException().Message}");
             }, TaskScheduler.Default);
     }
-
-    private static void ObserveDiscarded(Task task, string operation) => _ = task.ContinueWith(failed =>
-        Trace.TraceWarning($"DesktopGlass discarded {operation}: {failed.Exception!.GetBaseException().Message}"),
-        CancellationToken.None, TaskContinuationOptions.OnlyOnFaulted, TaskScheduler.Default);
 
     [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     private static extern bool SetProp(IntPtr window, string key, IntPtr value);

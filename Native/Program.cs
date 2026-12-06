@@ -23,7 +23,7 @@ internal static class Program
             }
             return;
         }
-        if (DesktopGlassDiagnostics.TryRun(args)) return;
+        if (args.Length != 0) return;
         using var guard = new Mutex(true, @"Local\DesktopGlass.Tray", out var firstInstance);
         if (!firstInstance) return;
         using var quit = new EventWaitHandle(false, EventResetMode.AutoReset, QuitEventName);

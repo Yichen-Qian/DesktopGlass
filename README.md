@@ -1,10 +1,10 @@
-# DesktopGlass 2.0
+# DesktopGlass 2.0.1
 
 DesktopGlass 是 Windows 11 x64 的托盘应用，为支持的系统菜单和面板提供液态玻璃材质，保留 Windows 原生交互。2.0 重点改善任务栏空白处右键、日历／通知和快速设置的材质呈现；Wi-Fi、蓝牙及本轮实测的其他快速设置详情页通过了视觉复测。
 
 ## 下载与运行
 
-从 [DesktopGlass 2.0 发布页](https://github.com/Yichen-Qian/DesktopGlass/releases/tag/v2.0.0) 任选一种：
+从 [DesktopGlass 2.0.1 发布页](https://github.com/Yichen-Qian/DesktopGlass/releases/tag/v2.0.1) 任选一种：
 
 - **Windows 安装包（MSI）**：安装到当前账户的 `%LOCALAPPDATA%\Programs\DesktopGlass`，可从开始菜单启动或从系统设置卸载。升级前请先退出正在运行的 DesktopGlass。
 - **免安装版（ZIP）**：解压到可写文件夹，双击 `DesktopGlass.exe`。
@@ -32,9 +32,13 @@ dotnet tool install wix --version 4.0.6 --tool-path .\artifacts\package-tools
 pwsh -File .\Packaging\Package-DesktopGlass.ps1 -DesktopGlassExe .\artifacts\release\DesktopGlass.exe -OutputDirectory .\artifacts\packages -Wix .\artifacts\package-tools\wix.exe
 ```
 
+## 2.0.1 改动
+
+保留 2.0 的玻璃样式及交互。采集帧改用有上限的复用缓冲区，移除为验收临时加入的采集入口和文件探针，不改变正式版的渲染算法。
+
 ## 代码入口
 
 - `Program.cs` 启动托盘程序，`TrayApp.cs` 管理配置、设置窗口和退出。
 - `ShellEffects.cs` 调度任务栏及托盘显示层，`StartMaterialSession.cs` 连接系统面板。小组件相关旧实现仍保留在源码中，但尚未接入正常运行路径，属于待完成覆盖项。
 - `GlassOptics.cpp` 为各面板计算折射与高光。 `NativeMaterial.cs` 校验和部署一份共享原生组件，`MaterialProtocol.json` 提供 C# 和 C++ 共用的协议版本与面板圆角。
-- `DesktopGlassDiagnostics.cs` 提供构建后的 `--check` 验证入口。
+- 回归测试位于 `Tests`，不会随正式程序运行。架构和测试指令见 [ARCHITECTURE.md](ARCHITECTURE.md)。
