@@ -5,3 +5,5 @@ artifacts/
 *.user
 /*.png
 /*.html
+/.ai-work/
+/Preview/

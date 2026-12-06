@@ -16,7 +16,7 @@ struct Glint
     bool tray = false;
 
     void Paint(winrt::Windows::UI::Xaml::FrameworkElement const& panel,
-        winrt::Windows::Foundation::Numerics::float2 pointer);
+        winrt::Windows::Foundation::Numerics::float2 pointer, bool selected = false, bool lightSurface = false);
     void Hide() noexcept;
     void Detach() noexcept;
 

@@ -22,7 +22,7 @@ internal sealed class TrayApp : ApplicationContext
     public TrayApp(string path, EventWaitHandle quit)
     {
         this.path = path;
-        preferences = Preferences.Load(path);
+        preferences = PreferencesStore.Load(path);
         settings = new(() => preferences, UpdateSettings, ReadStartup, UpdateStartup, SaveConfiguration);
         taskbarMaterial = new(preferences.Taskbar, ShellArea.Taskbar, inset: preferences.Tray, popup: preferences.Tray);
         flyoutMaterial = new(preferences.Start, ShellArea.Flyouts, popup: preferences.Tray);
@@ -114,7 +114,7 @@ internal sealed class TrayApp : ApplicationContext
     {
         saveTimer.Stop();
         if (!dirty) return;
-        try { preferences.Save(path); dirty = false; }
+        try { PreferencesStore.Save(path, preferences); dirty = false; }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException)
         {
             icon.ShowBalloonTip(4000, "桌面外观", "无法保存外观设置。", ToolTipIcon.Warning);

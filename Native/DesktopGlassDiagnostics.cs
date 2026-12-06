@@ -195,6 +195,7 @@ internal static class DesktopGlassDiagnostics
         Directory.CreateDirectory(directory);
         CheckStartTone();
         CheckSharedRim();
+        CheckLayeredWindow();
         var configuration = Preferences.Default;
         var runAtLogin = false;
         using var form = new SettingsForm(() => configuration, (surface, appearance) =>
@@ -217,8 +218,9 @@ internal static class DesktopGlassDiagnostics
         }
         Select("开始菜单");
         var shared = Controls(form).OfType<Label>().Single(label => label.AccessibleName == "共用设置的系统面板");
-        if (new[] { "小组件", "快速设置", "媒体控件", "通知", "日历", "搜索" }.Any(panel => !shared.Text.Contains(panel)))
-            throw new InvalidOperationException("The Start settings page must list every shared panel.");
+        if (shared.Text.Contains("小组件") ||
+            new[] { "快速设置", "媒体控件", "通知", "日历", "搜索" }.Any(panel => !shared.Text.Contains(panel)))
+            throw new InvalidOperationException("The Start settings page must list the styled shared panels.");
         var glass = Controls(form).OfType<Button>().Single(button => button.Text == "玻璃");
         var darkText = Controls(form).OfType<Button>().Single(button => button.AccessibleName == "字体颜色深色");
         form.PerformLayout();
@@ -267,8 +269,8 @@ internal static class DesktopGlassDiagnostics
             configuration.Tray is not { BodyOpacity: 34, Refraction: 63 } || configuration.Taskbar != Preferences.Default.Taskbar)
             throw new InvalidOperationException("The four appearance settings must be independent.");
         var savePath = Path.Combine(directory, "test-settings.json");
-        configuration.Save(savePath);
-        if (Preferences.Load(savePath) != configuration) throw new InvalidOperationException("Preferences round-trip failed.");
+        PreferencesStore.Save(savePath, configuration);
+        if (PreferencesStore.Load(savePath) != configuration) throw new InvalidOperationException("Preferences round-trip failed.");
         var legacyJson = System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(savePath));
         legacyJson!["Start"]!.AsObject().Remove("TextTone");
         legacyJson.AsObject().Remove("Folder");
@@ -277,7 +279,7 @@ internal static class DesktopGlassDiagnostics
         legacyJson["Start"]!["FolderRefraction"] = 32;
         legacyJson["Start"]!["FolderTint"] = unchecked((int)0xFF263348);
         File.WriteAllText(savePath, legacyJson.ToJsonString());
-        var migrated = Preferences.Load(savePath);
+        var migrated = PreferencesStore.Load(savePath);
         if (migrated.Start.TextTone != TextTone.Auto || migrated.Tray != Preferences.Default.Tray ||
             migrated.Folder is not { BodyOpacity: 61, Refraction: 32, Tint: unchecked((int)0xFF263348) })
             throw new InvalidOperationException("Older preferences must migrate the folder settings and default the new tray.");
@@ -299,8 +301,9 @@ internal static class DesktopGlassDiagnostics
         if (darkText.Visible || Measure("底色不透明度").Visible)
             throw new InvalidOperationException("Start controls leaked into taskbar settings.");
         Select("隐藏托盘");
-        if (!shared.Text.Contains("电源菜单") || !shared.Text.Contains("任务栏应用及空白处右键菜单"))
-            throw new InvalidOperationException("The tray settings page must list all three shared menus.");
+        if (shared.Text.Contains("键盘布局") ||
+            new[] { "电源菜单", "任务栏右键菜单", "Win+X" }.Any(panel => !shared.Text.Contains(panel)))
+            throw new InvalidOperationException("The tray settings page must list the styled shared system menus.");
         var slots = Controls(form).OfType<ComboBox>().Single(control => control.AccessibleName == "已保存的配置");
         var apply = Controls(form).OfType<Button>().Single(button => button.Text == "应用配置");
         for (var slot = 0; slot < Preferences.ConfigurationLimit; slot++)
@@ -316,15 +319,15 @@ internal static class DesktopGlassDiagnostics
             throw new InvalidOperationException("A stored configuration did not apply independently.");
         Measure("模糊").Value = 17;
         Controls(form).OfType<Button>().Single(button => button.Text == "覆盖配置 2").PerformClick();
-        configuration.Save(savePath);
-        var saved = Preferences.Load(savePath);
+        PreferencesStore.Save(savePath, configuration);
+        var saved = PreferencesStore.Load(savePath);
         if (saved.Saved(Surface.Tray, 1)?.Blur != 17 || saved.Saved(Surface.Tray, 2)?.Blur != 7 ||
             saved.Configurations?[Surface.Tray].Length != Preferences.ConfigurationLimit)
             throw new InvalidOperationException("Saved configuration capacity or persistence is incorrect.");
         SavePreview("saved-configurations.png");
         form.Close();
         if (form.IsDisposed || form.Visible) throw new InvalidOperationException("Settings must close to the tray.");
-        File.WriteAllText(Path.Combine(directory, "checks.txt"), "settings, glass defaults, five configuration slots, startup switch, persistence, reset, close to tray, fast tone switching, shared optics: OK");
+        File.WriteAllText(Path.Combine(directory, "checks.txt"), "settings, glass defaults, five configuration slots, startup switch, persistence, reset, close to tray, fast tone switching, shared optics, local rim updates and layered-window fallback: OK");
 
         static IEnumerable<Control> Controls(Control root) =>
             root.Controls.Cast<Control>().SelectMany(child => Controls(child).Prepend(child));
@@ -342,6 +345,35 @@ internal static class DesktopGlassDiagnostics
         if (!NativeGlassRenderer.Render(rim, backdrop, panel, capture, 1, GlassPainter.PanelRadius, edge, GlassFinish.Pointer, appearance) ||
             rim.GetPixel(44, 1).A < 36 || rim.GetPixel(0, 0).A != 0 || rim.GetPixel(65, 46).A != 0)
             throw new InvalidOperationException("The shared optical renderer must draw a clipped rim with a clear center.");
+
+        var window = new ShellWindow(IntPtr.Zero, Surface.Taskbar, panel, 1, "renderer test");
+        if (GlassPainter.BuildRimFrame(window, appearance, new Bitmap(backdrop), new Rectangle(0, 0, 16, 16)) is { } rejected)
+        {
+            rejected.Dispose();
+            throw new InvalidOperationException("Native rejection created a publishable rim frame.");
+        }
+
+        using var partial = new Bitmap(panel.Width, panel.Height, System.Drawing.Imaging.PixelFormat.Format32bppPArgb);
+        var untouched = Color.FromArgb(255, 13, 25, 37);
+        using (var paint = Graphics.FromImage(partial)) paint.Clear(untouched);
+        var update = new Rectangle(4, 0, 73, panel.Height);
+        if (!NativeGlassRenderer.Render(partial, backdrop, panel, capture, 1, GlassPainter.PanelRadius, edge,
+            GlassFinish.Pointer, appearance, update))
+            throw new InvalidOperationException("The local rim update did not render.");
+        for (var y = 0; y < panel.Height; ++y)
+        for (var x = 0; x < panel.Width; ++x)
+        {
+            var expected = update.Contains(x, y) ? rim.GetPixel(x, y) : untouched;
+            if (partial.GetPixel(x, y).ToArgb() != expected.ToArgb())
+                throw new InvalidOperationException("A partial rim must match the full render and leave its surroundings intact.");
+        }
+    }
+
+    private static void CheckLayeredWindow()
+    {
+        using var owner = new Form { ShowInTaskbar = false };
+        using var layer = new GlassLayer();
+        layer.CheckPresentation(owner.Handle, new Rectangle(64, 64, 48, 32));
     }
 
     private static void CheckStartTone()

@@ -1,4 +1,13 @@
 {
-  "Revision": 68,
-  "PanelRadius": 16
+  "ProtocolRevision": 72,
+  "PanelRadius": 16,
+  "FrameMapName": "DesktopGlass.EdgePixels",
+  "FrameHeaderBytes": 16,
+  "MapHeaderBytes": 8,
+  "MinFrameDimension": 32,
+  "MaxFrameDimension": 2200,
+  "TaskbarMapName": "TaskbarTargets",
+  "TrayMapName": "TrayTargets",
+  "TargetCapacity": 128,
+  "ComponentRevision": 89
 }

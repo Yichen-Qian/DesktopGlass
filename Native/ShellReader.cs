@@ -11,6 +11,7 @@ internal static class ShellReader
 {
     private const int Cloaked = 14;
     private const int FrameBounds = 9;
+    private const uint GetAppBarState = 4, GetTaskbarPosition = 5, AutoHideState = 1;
     private const string StartHost = "StartMenuExperienceHost";
     private const string SearchHost = "SearchHost";
 
@@ -21,7 +22,9 @@ internal static class ShellReader
     [DllImport("user32.dll")]
     private static extern bool IsWindowVisible(IntPtr handle);
     [DllImport("user32.dll")]
-    private static extern IntPtr GetForegroundWindow();
+    internal static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern int GetClassName(IntPtr handle, System.Text.StringBuilder name, int capacity);
     [DllImport("user32.dll")]
     private static extern IntPtr WindowFromPoint(Point point);
     [DllImport("user32.dll")]
@@ -30,6 +33,8 @@ internal static class ShellReader
     private static extern uint GetDpiForWindow(IntPtr handle);
     [DllImport("user32.dll")]
     private static extern bool GetWindowRect(IntPtr handle, out Rect rect);
+    [DllImport("shell32.dll")]
+    private static extern nuint SHAppBarMessage(uint message, ref AppBarData data);
     [DllImport("dwmapi.dll", EntryPoint = "DwmGetWindowAttribute")]
     private static extern int GetAttribute(IntPtr handle, int attribute, out int value, int size);
     [DllImport("dwmapi.dll", EntryPoint = "DwmGetWindowAttribute")]
@@ -37,6 +42,16 @@ internal static class ShellReader
 
     [StructLayout(LayoutKind.Sequential)]
     private struct Rect { public int Left, Top, Right, Bottom; }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct AppBarData
+    {
+        public uint Size;
+        public IntPtr Window;
+        public uint CallbackMessage, Edge;
+        public Rect Bounds;
+        public IntPtr Parameter;
+    }
 
     public static List<ShellWindow> VisibleWindows()
     {
@@ -59,18 +74,43 @@ internal static class ShellReader
                 !string.Equals(ReadProcessName(OwnerProcessId(handle)), "explorer", StringComparison.OrdinalIgnoreCase) ||
                 !GetWindowRect(handle, out var rect)) continue;
             var native = Rectangle.FromLTRB(rect.Left, rect.Top, rect.Right, rect.Bottom);
-            var targets = ReadNativeTargets("TrayTargets");
+            var targets = NativeTargetMap.Read(tray: true);
             if (native.Contains(targets.Bounds) && targets.Controls.Length > 0)
                 windows.Add(new(handle, Surface.Tray, targets.Bounds, Scale(handle), "explorer"));
         }
         return windows;
     }
 
-    public static ShellWindow? ReadVisiblePrimaryTaskbar()
+    public static ShellWindow? ReadPrimaryTaskbarMaterial()
     {
         var handles = TaskbarHandles().Take(2).ToArray();
-        return handles.Length == 1 ? VisibleWindows().Find(window => window.Handle == handles[0]) : null;
+        if (handles.Length != 1) return null;
+        return ReadAutohideTaskbar(handles[0]) ?? VisibleWindows().Find(window => window.Handle == handles[0]);
     }
+
+    public static ShellWindow? ReadAutohideTaskbar()
+    {
+        var handles = TaskbarHandles().Take(2).ToArray();
+        return handles.Length == 1 ? ReadAutohideTaskbar(handles[0]) : null;
+    }
+
+    private static ShellWindow? ReadAutohideTaskbar(IntPtr handle)
+    {
+        AppBarData data = new() { Size = (uint)Marshal.SizeOf<AppBarData>() };
+        if ((SHAppBarMessage(GetAppBarState, ref data) & AutoHideState) == 0 ||
+            SHAppBarMessage(GetTaskbarPosition, ref data) == 0 || !GetWindowRect(handle, out var actual)) return null;
+
+        var shown = ToRectangle(data.Bounds);
+        if (shown.Width < 80 || shown.Height < 25 || shown.Size != ToRectangle(actual).Size ||
+            !Screen.FromRectangle(shown).Bounds.Contains(shown)) return null;
+        return new(handle, Surface.Taskbar, shown, Scale(handle), "explorer");
+    }
+
+    public static bool IsAutohideTaskbarExposed(ShellWindow window) =>
+        GetWindowRect(window.Handle, out var actual) && ToRectangle(actual).Contains(window.Bounds) &&
+        IsVisibleAndUncloaked(window.Handle) && Exposed(window.Handle, window.Bounds);
+
+    private static Rectangle ToRectangle(Rect rect) => Rectangle.FromLTRB(rect.Left, rect.Top, rect.Right, rect.Bottom);
 
     public static bool IsVisibleAndUncloaked(IntPtr handle) => IsWindowVisible(handle) &&
         GetAttribute(handle, Cloaked, out var cloaked, sizeof(int)) == 0 && cloaked == 0;
@@ -150,11 +190,24 @@ internal static class ShellReader
     public static ShellWindow? ReadVisibleWidgetHost()
     {
         var foreground = GetForegroundWindow();
-        if (!WindowsOfClass("WindowsDashboard").Contains(foreground) || !IsVisibleAndUncloaked(foreground) ||
-            !GetWindowRect(foreground, out var bounds)) return null;
+        return IsVisibleAndUncloaked(foreground) ? ReadWidgetHost(foreground) : null;
+    }
+
+    public static ShellWindow? ReadWidgetHost()
+    {
+        foreach (var window in WindowsOfClass("WindowsDashboard"))
+            if (ReadWidgetHost(window) is { } host) return host;
+        return null;
+    }
+
+    public static ShellWindow? ReadWidgetHost(IntPtr window)
+    {
+        var name = new System.Text.StringBuilder(32);
+        if (GetClassName(window, name, name.Capacity) == 0 || name.ToString() != "WindowsDashboard" ||
+            !GetWindowRect(window, out var bounds)) return null;
         try
         {
-            using var process = Process.GetProcessById((int)OwnerProcessId(foreground));
+            using var process = Process.GetProcessById((int)OwnerProcessId(window));
             var packages = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "WindowsApps");
             if (process.MainModule?.FileName is not { } image) return null;
             var components = Path.GetRelativePath(packages, image).Split(Path.DirectorySeparatorChar);
@@ -163,7 +216,7 @@ internal static class ShellReader
                 !components[0].EndsWith("_cw5n1h2txyewy", StringComparison.OrdinalIgnoreCase) ||
                 !string.Equals(Path.Combine(components[1], components[2]), @"Dashboard\Widgets.exe", StringComparison.OrdinalIgnoreCase)) return null;
             var area = Rectangle.FromLTRB(bounds.Left, bounds.Top, bounds.Right, bounds.Bottom);
-            return new(foreground, Surface.Start, area, Scale(foreground), WidgetBoard.Host);
+            return new(window, Surface.Start, area, Scale(window), WidgetBoard.Host);
         }
         catch (Exception error) when (error is ArgumentException or InvalidOperationException or System.ComponentModel.Win32Exception)
         {
@@ -247,19 +300,40 @@ internal static class ShellReader
         {
             var point = horizontal ? new Point(box.Left + box.Width * part / 4, box.Top + box.Height / 2)
                 : new Point(box.Left + box.Width / 2, box.Top + box.Height * part / 4);
-            if (GetAncestor(WindowFromPoint(point), 2) != handle) return false;
+            if (!TaskbarOwnsPoint(handle, point)) return false;
         }
         return true;
     }
 
+    private static bool TaskbarOwnsPoint(IntPtr taskbar, Point point)
+    {
+        var hit = GetAncestor(WindowFromPoint(point), 2);
+        if (hit == taskbar) return true;
+        if (hit == IntPtr.Zero) return false;
+
+        // The IME menu's transparent dismiss surface temporarily owns taskbar hit tests.
+        var name = new System.Text.StringBuilder(64);
+        if (GetClassName(hit, name, name.Capacity) == 0 || name.ToString() != "Shell_InputSwitchDismissOverlay")
+            return false;
+        var thread = GetWindowThreadProcessId(hit, out var owner);
+        if (thread == 0 || owner != OwnerProcessId(taskbar)) return false;
+        if (thread == GetWindowThreadProcessId(taskbar, out _)) return true;
+
+        // The expanded keyboard layout uses its own Explorer UI thread and dismiss surface.
+        return WindowsOfClass("Shell_InputSwitchTopLevelWindow").Any(window =>
+            IsVisibleAndUncloaked(window) && GetWindowThreadProcessId(window, out var inputOwner) == thread &&
+            inputOwner == owner);
+    }
+
     public static bool OwnsPoint(ShellWindow window, Point point) =>
+        window.Surface == Surface.Taskbar ? TaskbarOwnsPoint(window.Handle, point) :
         GetAncestor(WindowFromPoint(point), 2) == window.Handle;
 
     public static ShellControl[] ReadControls(ShellWindow window)
     {
         if (window.Surface is Surface.Taskbar or Surface.Tray)
         {
-            var frame = ReadNativeTargets(window.Surface == Surface.Taskbar ? "TaskbarTargets" : "TrayTargets");
+            var frame = NativeTargetMap.Read(window.Surface == Surface.Tray);
             if (frame.Bounds == window.Bounds && frame.Controls.Length > 0) return frame.Controls;
             if (window.Surface == Surface.Tray) return [];
         }
@@ -299,27 +373,5 @@ internal static class ShellReader
         {
             return [];
         }
-    }
-
-    private static (Rectangle Bounds, ShellControl[] Controls) ReadNativeTargets(string name)
-    {
-        try
-        {
-            using var map = System.IO.MemoryMappedFiles.MemoryMappedFile.OpenExisting(
-                @"Local\DesktopGlass." + name + NativeMaterial.Suffix, System.IO.MemoryMappedFiles.MemoryMappedFileRights.Read);
-            using var view = map.CreateViewAccessor(0, 0, System.IO.MemoryMappedFiles.MemoryMappedFileAccess.Read);
-            var sequence = view.ReadInt32(0);
-            var count = view.ReadInt32(4);
-            Rectangle ReadRect(int position) => Rectangle.FromLTRB(view.ReadInt32(position), view.ReadInt32(position + 4),
-                view.ReadInt32(position + 8), view.ReadInt32(position + 12));
-            if (sequence == 0 || (sequence & 1) != 0 || count is < 1 or > 128) return (Rectangle.Empty, []);
-            var bounds = ReadRect(8);
-            var result = new ShellControl[count];
-            for (var index = 0; index < count; index++)
-                result[index] = new(ReadRect(24 + index * 16), "NativeTaskbarButton");
-            Thread.MemoryBarrier();
-            return sequence == view.ReadInt32(0) ? (bounds, result) : (Rectangle.Empty, []);
-        }
-        catch (Exception error) when (error is IOException or UnauthorizedAccessException) { return (Rectangle.Empty, []); }
     }
 }

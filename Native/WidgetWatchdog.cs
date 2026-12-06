@@ -7,10 +7,15 @@ internal sealed class WidgetWatchdog : IDisposable
 {
     private readonly EventWaitHandle pulse, ready, stop;
     private readonly Process process;
+    private readonly IntPtr window;
+    private readonly uint owner;
 
-    private WidgetWatchdog(Process process, EventWaitHandle pulse, EventWaitHandle ready, EventWaitHandle stop)
+    private WidgetWatchdog(Process process, EventWaitHandle pulse, EventWaitHandle ready, EventWaitHandle stop,
+        IntPtr window, uint owner)
     {
         this.process = process;
+        this.window = window;
+        this.owner = owner;
         this.pulse = pulse;
         this.ready = ready;
         this.stop = stop;
@@ -18,6 +23,9 @@ internal sealed class WidgetWatchdog : IDisposable
 
     public static WidgetWatchdog? Start(ShellWindow window)
     {
+        var owner = ShellReader.OwnerProcessId(window.Handle);
+        if (owner == 0) return null;
+
         var nonce = Guid.NewGuid().ToString("N");
         var pulse = new EventWaitHandle(false, EventResetMode.AutoReset, Prefix(nonce) + ".Pulse");
         var ready = new EventWaitHandle(false, EventResetMode.ManualReset, Prefix(nonce) + ".Ready");
@@ -27,7 +35,7 @@ internal sealed class WidgetWatchdog : IDisposable
             var start = new ProcessStartInfo(Environment.ProcessPath!) { UseShellExecute = false, CreateNoWindow = true };
             foreach (var value in new[] { "--watch-widget", Environment.ProcessId.ToString(CultureInfo.InvariantCulture),
                 window.Handle.ToInt64().ToString(CultureInfo.InvariantCulture), nonce }) start.ArgumentList.Add(value);
-            if (Process.Start(start) is { } process) return new(process, pulse, ready, stop);
+            if (Process.Start(start) is { } process) return new(process, pulse, ready, stop, window.Handle, owner);
         }
         catch (Exception error) when (error is InvalidOperationException or System.ComponentModel.Win32Exception) { }
         ready.Dispose();
@@ -36,7 +44,9 @@ internal sealed class WidgetWatchdog : IDisposable
         return null;
     }
 
-    public bool IsReady => !process.HasExited && ready.WaitOne(0);
+    public bool IsCurrent => !process.HasExited && ShellReader.OwnerProcessId(window) == owner;
+    public bool Watches(IntPtr candidate) => window == candidate && IsCurrent;
+    public bool IsReady => IsCurrent && ready.WaitOne(0);
     public void KeepAlive() => pulse.Set();
 
     public static void Run(string[] args)
@@ -44,8 +54,9 @@ internal sealed class WidgetWatchdog : IDisposable
         if (args.Length != 4 || !int.TryParse(args[1], out var parentId) || !long.TryParse(args[2], out var windowHandle) ||
             !Guid.TryParseExact(args[3], "N", out _)) return;
         var window = new IntPtr(windowHandle);
-        if (ShellReader.ReadVisibleWidgetHost() is not { } widget || widget.Handle != window) return;
         var owner = ShellReader.OwnerProcessId(window);
+        if (owner == 0 || ShellReader.ReadWidgetHost(window) is null || ShellReader.OwnerProcessId(window) != owner)
+            return;
         try
         {
             using var parent = Process.GetProcessById(parentId);

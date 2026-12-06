@@ -1,5 +1,3 @@
-using System.Text.Json;
-
 namespace DesktopGlass;
 
 internal enum Surface { Taskbar, Start, Folder, Tray }
@@ -74,49 +72,5 @@ internal sealed record Preferences(Appearance Taskbar, Appearance Start, Appeara
         var configurations = Configurations is null ? new Dictionary<Surface, Appearance?[]>() : new(Configurations);
         configurations[surface] = entries;
         return this with { Configurations = configurations };
-    }
-
-    public static Preferences Load(string path)
-    {
-        try
-        {
-            using var json = JsonDocument.Parse(File.ReadAllText(path));
-            var value = json.RootElement.Deserialize<Preferences>();
-            if (value?.Taskbar is not null && value.Start is not null)
-            {
-                var folder = value.Folder;
-                if (folder is null)
-                {
-                    var legacy = json.RootElement.GetProperty(nameof(Start));
-                    folder = Default.Folder with
-                    {
-                        BodyOpacity = LegacyInt(legacy, "FolderOpacity") ?? Default.Folder.BodyOpacity,
-                        Refraction = LegacyInt(legacy, "FolderRefraction") ?? Default.Folder.Refraction,
-                        Tint = LegacyInt(legacy, "FolderTint")
-                    };
-                }
-                return new(value.Taskbar.Validated(), value.Start.Validated(), folder.Validated(),
-                    value.Tray?.Validated() ?? Default.Tray)
-                {
-                    Configurations = value.Configurations?.Where(pair => Enum.IsDefined(pair.Key) && pair.Value is not null)
-                        .ToDictionary(pair => pair.Key, pair => pair.Value.Take(ConfigurationLimit)
-                            .Select(entry => entry?.Validated()).ToArray())
-                };
-            }
-        }
-        catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException) { }
-        return Default;
-    }
-
-    private static int? LegacyInt(JsonElement source, string name) =>
-        source.TryGetProperty(name, out var value) && value.ValueKind == JsonValueKind.Number &&
-        value.TryGetInt32(out var number) ? number : null;
-
-    public void Save(string path)
-    {
-        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
-        var temporary = path + ".new";
-        File.WriteAllText(temporary, JsonSerializer.Serialize(this, new JsonSerializerOptions { WriteIndented = true }));
-        File.Move(temporary, path, overwrite: true);
     }
 }

@@ -2,22 +2,20 @@ using System.Runtime.InteropServices;
 using System.Security.AccessControl;
 using System.Security.Cryptography;
 using System.Security.Principal;
-using System.Text.Json;
 
 namespace DesktopGlass;
 
 internal static class NativeMaterial
 {
-    private sealed record Protocol(int Revision, int PanelRadius);
     private sealed record Image(byte[] Bytes, byte[] Digest);
-    private static readonly Protocol protocol = ReadProtocol();
+    private static readonly MaterialWire protocol = MaterialWire.Current;
     private static readonly Lazy<Image?> image = new(ReadImage);
     private static readonly object provisionLock = new();
 
     public static bool IsAvailable => image.Value is not null;
     public static int PanelRadius => protocol.PanelRadius;
-    public static string Suffix { get; } = "." + protocol.Revision;
-    public static string ComponentName { get; } = $"DesktopGlass.StartMaterial.v{protocol.Revision}.dll";
+    public static string Suffix { get; } = "." + protocol.ComponentRevision;
+    public static string ComponentName { get; } = $"DesktopGlass.StartMaterial.v{protocol.ComponentRevision}.dll";
 
     public static string? Provision(string? packageFamily = null)
     {
@@ -71,13 +69,6 @@ internal static class NativeMaterial
             file.SetAccessControl(fileAccess);
         }
         finally { FreeSid(package); }
-    }
-
-    private static Protocol ReadProtocol()
-    {
-        using var resource = typeof(NativeMaterial).Assembly.GetManifestResourceStream("DesktopGlass.MaterialProtocol");
-        return resource is not null && JsonSerializer.Deserialize<Protocol>(resource) is { Revision: > 0, PanelRadius: > 0 } version
-            ? version : throw new InvalidOperationException("The material protocol metadata is missing or invalid.");
     }
 
     private static Image? ReadImage()

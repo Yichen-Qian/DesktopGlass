@@ -63,9 +63,11 @@ float Sample(BackdropView const& image, float x, float y, int channel)
 bool Backdrop::Read(void const* data, size_t length)
 {
     struct Header { int left, top, width, height; } header{};
+    static_assert(sizeof(header) == material_protocol::FrameHeaderBytes);
     if (!data || length < sizeof(header)) return false;
     std::memcpy(&header, data, sizeof(header));
-    if (header.width < 32 || header.width > 2200 || header.height < 32 || header.height > 2200 ||
+    if (header.width < material_protocol::MinFrameDimension || header.width > material_protocol::MaxFrameDimension ||
+        header.height < material_protocol::MinFrameDimension || header.height > material_protocol::MaxFrameDimension ||
         header.left < -100000 || header.left > 100000 || header.top < -100000 || header.top > 100000 ||
         length != sizeof(header) + 4ull * header.width * header.height) return false;
     auto first = static_cast<unsigned char const*>(data) + sizeof(header);
@@ -129,10 +131,10 @@ float Backdrop::MeanBrightness(RECT panel) const noexcept
     return brightness / (columns * rows);
 }
 
-float Backdrop::SurroundingBrightness(RECT panel) const noexcept
+float Backdrop::SurroundingBrightness(RECT panel, int distance) const noexcept
 {
     if (!Contains(panel)) return .5f;
-    constexpr int samples = 12, distance = 8;
+    constexpr int samples = 12;
     float brightness = 0;
     int count = 0;
     const auto add = [&](int x, int y) {
@@ -154,7 +156,8 @@ float Backdrop::SurroundingBrightness(RECT panel) const noexcept
 }
 
 bool RenderPixels(unsigned char* target, int stride, RECT bounds, float scale, float radius, POINT pointer, Finish finish,
-    Settings settings, BackdropView const& sample)
+    Settings settings, BackdropView const& sample, RECT const* dirty = nullptr, float openingGutter = 0,
+    float backdropMix = 1.f, float highlightMix = 1.f)
 {
     const auto w = bounds.right - bounds.left;
     const auto h = bounds.bottom - bounds.top;
@@ -162,6 +165,8 @@ bool RenderPixels(unsigned char* target, int stride, RECT bounds, float scale, f
         w < 2 || h < 2 || stride < w * 4 || sample.bounds.left > bounds.left || sample.bounds.top > bounds.top ||
         sample.bounds.right < bounds.right || sample.bounds.bottom < bounds.bottom ||
         sample.stride < (sample.bounds.right - sample.bounds.left) * 4) return false;
+    RECT region{0, 0, w, h};
+    if (dirty && !IntersectRect(&region, &region, dirty)) return true;
     const auto straightBand = std::clamp((std::min)(w, h) * .23f, 1.2f * scale, 15.f * scale);
     const auto maximumBand = straightBand * 1.42f;
     const auto bodyAlpha = (settings.bodyTint >> 24) / 255.f;
@@ -187,13 +192,18 @@ bool RenderPixels(unsigned char* target, int stride, RECT bounds, float scale, f
     const auto blurRadius = std::sqrt(settings.blur) * scale;
     const auto rimMargin = static_cast<int>(std::ceil(radius + maximumBand + 1));
 
-    for (int y = 0; y < h; ++y)
+    for (int y = region.top; y < region.bottom; ++y)
     {
-        std::memset(target + static_cast<size_t>(y) * stride, 0, static_cast<size_t>(w) * 4);
+        std::memset(target + static_cast<size_t>(y) * stride + 4 * region.left, 0,
+            static_cast<size_t>(region.right - region.left) * 4);
         const bool clearMiddleRow = !bodyAlpha && y >= rimMargin && y < h - rimMargin && w > 2 * rimMargin;
-        for (int x = 0; x < w; ++x)
+        for (int x = region.left; x < region.right; ++x)
         {
-            if (clearMiddleRow && x == rimMargin) x = w - rimMargin;
+            if (clearMiddleRow && x >= rimMargin && x < w - rimMargin)
+            {
+                x = w - rimMargin;
+                if (x >= region.right) break;
+            }
             const auto localX = x + .5f - cx;
             const auto localY = y + .5f - cy;
             const auto qx = std::abs(localX) - cx + radius;
@@ -238,20 +248,20 @@ bool RenderPixels(unsigned char* target, int stride, RECT bounds, float scale, f
             const auto lip = bell(depth / scale, .7f, .68f);
             const auto innerReflection = shoulder * bell(depth / scale, 2.6f, 1.25f);
             const auto specular = finish == Finish::Lens ? 0.f : std::min(.92f,
-                ((lip + .14f * innerReflection) * key + (lip + .40f * innerReflection) * pointerLight) * strength);
+                ((lip + .14f * innerReflection) * key + (lip + .40f * innerReflection) * pointerLight) * strength) * highlightMix;
             const auto lens = std::clamp((bevel * (2.35f + curvature * .95f) +
                 .28f * shoulder) * settings.refraction, 0.f, 1.f);
             const auto reflected = (bevel + .17f * shoulder) * (.13f + .22f * curvature) * strength;
             const auto side = lip * .095f * nx * nx * strength;
-            const auto edgeAlpha = std::clamp(lens * (.33f + .22f * settings.opacity) +
-                specular + reflected + side, 0.f, .63f + .30f * specular);
+            const auto edgeAlpha = std::clamp(specular + backdropMix *
+                (lens * (.33f + .22f * settings.opacity) + reflected + side), 0.f, .63f + .30f * specular);
             const auto alpha = coverage * (edgeAlpha + bodyAlpha * (1 - edgeAlpha));
             target[offset + 3] = static_cast<unsigned char>(std::lround(255 * alpha));
             for (int channel = 0; channel < 3; ++channel)
             {
                 // Sample beyond the plate so text and the previous rim cannot enter the refraction.
-                const auto displacement = depth + 1.5f * scale + bevel * settings.refraction * straightBand *
-                    (1.22f + .60f * curvature + (1 - channel) * .106f);
+                const auto displacement = depth + std::max(openingGutter * scale, 1.5f * scale +
+                    bevel * settings.refraction * straightBand * (1.22f + .60f * curvature + (1 - channel) * .106f));
                 const auto sx = bounds.left + x + nx * displacement;
                 const auto sy = bounds.top + y + ny * displacement;
                 auto color = Sample(sample, sx, sy, channel);
@@ -263,14 +273,16 @@ bool RenderPixels(unsigned char* target, int stride, RECT bounds, float scale, f
                         color += Sample(sample, sx + direction * dx, sy + direction * dy, channel);
                     color /= 3;
                 }
-                const auto outside = depth + (2.f + 1.1f * bevel * straightBand / scale) * scale;
+                const auto outside = depth + std::max(openingGutter * scale,
+                    (2.f + 1.1f * bevel * straightBand / scale) * scale);
                 const auto rx = bounds.left + x + nx * outside;
                 const auto ry = bounds.top + y + ny * outside;
                 color = std::lerp(color, Sample(sample, rx, ry, channel), reflected);
                 if (settings.tint >> 24)
                     color = std::lerp(color, linear[(settings.tint >> (channel * 8)) & 255], .24f);
                 color *= 1 - side;
-                const auto value = std::clamp(std::lerp(color, .98f, specular), 0.f, 1.f);
+                // Before the first composited capture settles, only the untinted glass highlight is visible.
+                const auto value = std::clamp(std::lerp(.98f, std::lerp(color, .98f, specular), backdropMix), 0.f, 1.f);
                 target[offset + channel] = static_cast<unsigned char>(std::lround(coverage *
                     (encoded[std::lround(value * 4096)] * edgeAlpha + body[channel] * (1 - edgeAlpha))));
             }
@@ -279,28 +291,40 @@ bool RenderPixels(unsigned char* target, int stride, RECT bounds, float scale, f
     return true;
 }
 
-bool Frame::Render(RECT bounds, float scale, float radius, POINT pointer, Finish finish, Settings settings, Backdrop const& sample)
+bool Frame::Render(RECT bounds, float scale, float radius, POINT pointer, Finish finish, Settings settings,
+    Backdrop const& sample, bool protectOpening)
 {
     const auto w = bounds.right - bounds.left;
     const auto h = bounds.bottom - bounds.top;
     if (w < 2 || h < 2 || !sample.Contains(bounds)) return false;
     if (!bitmap || bitmap.PixelWidth() != w || bitmap.PixelHeight() != h)
         bitmap = winrt::Windows::UI::Xaml::Media::Imaging::WriteableBitmap(w, h);
+    const auto now = GetTickCount64();
+    if (protectOpening && !openedAt) openedAt = now;
+    // The first capture may still contain the system shadow from the prior compositor frame.
+    const auto openingAge = static_cast<float>(now - openedAt);
+    const auto opticalProgress = protectOpening ? std::clamp((openingAge - 170.f) / 240.f, 0.f, 1.f) : 1.f;
+    const auto backdropMix = opticalProgress * opticalProgress * (3.f - 2.f * opticalProgress);
+    const auto highlightProgress = protectOpening ? std::clamp((openingAge - 25.f) / 225.f, 0.f, 1.f) : 1.f;
+    const auto highlightMix = std::lerp(.12f, 1.f, highlightProgress * highlightProgress * (3.f - 2.f * highlightProgress));
+    const auto openingGutter = protectOpening ? 22.f * (1.f - backdropMix) : 0.f;
     const auto buffer = bitmap.PixelBuffer();
     if (buffer.Capacity() < static_cast<size_t>(w) * h * 4 ||
         !RenderPixels(buffer.data(), w * 4, bounds, scale, radius, pointer, finish, settings,
-            {sample.bounds, sample.pixels.data(), (sample.bounds.right - sample.bounds.left) * 4})) return false;
+            {sample.bounds, sample.pixels.data(), (sample.bounds.right - sample.bounds.left) * 4}, nullptr,
+            openingGutter, backdropMix, highlightMix))
+        return false;
     bitmap.Invalidate();
     return true;
 }
 
 extern "C" int __stdcall RenderDesktopGlass(unsigned char* output, int outputStride, RECT const* plate, float scale,
     float radius, POINT const* pointer, int finish, glass_optics::Settings const* settings, unsigned char const* input,
-    int inputStride, RECT const* source) noexcept
+    int inputStride, RECT const* source, RECT const* dirty) noexcept
 {
     if (!plate || !source || !pointer || !settings || finish < 0 || finish > 2) return 0;
     return glass_optics::RenderPixels(output, outputStride, *plate, scale, radius, *pointer,
-        static_cast<glass_optics::Finish>(finish), *settings, {*source, input, inputStride});
+        static_cast<glass_optics::Finish>(finish), *settings, {*source, input, inputStride}, dirty);
 }
 
 }

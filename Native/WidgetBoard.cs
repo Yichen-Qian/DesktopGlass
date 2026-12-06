@@ -18,64 +18,82 @@ internal static class WidgetBoard
 
     public static Frame? Capture(ShellWindow host, bool useLightText)
     {
-        var width = host.Bounds.Width;
+        var hostWidth = host.Bounds.Width;
         var height = host.Bounds.Height;
-        if (width is < 500 or > 9000 || height is < 450 or > 6000 || (long)width * height > 26_000_000)
+        if (hostWidth is < 500 or > 9000 || height is < 450 or > 6000 || (long)hostWidth * height > 26_000_000)
             return null;
 
         try
         {
-            using var bitmap = new Bitmap(width, height, PixelFormat.Format32bppRgb);
-            using (var graphics = Graphics.FromImage(bitmap))
-            {
-                var dc = graphics.GetHdc();
-                try { if (!PrintWindow(host.Handle, dc, 2)) return null; }
-                finally { graphics.ReleaseHdc(dc); }
-            }
-
-            var data = bitmap.LockBits(new(Point.Empty, host.Bounds.Size), ImageLockMode.ReadOnly, bitmap.PixelFormat);
-            try
-            {
-                var left = width;
-                var right = 0;
-                var row = new int[width];
-                var tolerance = (int)Math.Ceiling(5 * host.Scale);
-                foreach (var y in new[] { height * 3 / 5, height * 4 / 5, height * 9 / 10 })
-                {
-                    Marshal.Copy(data.Scan0 + data.Stride * y, row, 0, width);
-                    var start = Array.FindIndex(row, IsPanelPixel);
-                    var end = Array.FindLastIndex(row, IsPanelPixel) + 1;
-                    if (start < 4 || end - start < 220 * host.Scale || end - start > width * .9 ||
-                        Math.Min(start, width - end) > width / 25 ||
-                        (right > 0 && (Math.Abs(start - left) > tolerance || Math.Abs(end - right) > tolerance)))
-                        return null;
-                    left = start;
-                    right = end;
-                }
-
-                var top = height;
-                var bottom = 0;
-                foreach (var x in new[] { left + (right - left) / 3, left + (right - left) * 2 / 3 })
-                {
-                    var first = 0;
-                    while (first < height && !IsPanelPixel(Marshal.ReadInt32(data.Scan0, first * data.Stride + 4 * x))) first++;
-                    var last = height;
-                    while (last > first && !IsPanelPixel(Marshal.ReadInt32(data.Scan0, (last - 1) * data.Stride + 4 * x))) last--;
-                    if (first < 4 || first > height / 8 || last < height * .82 ||
-                        (bottom > 0 && (Math.Abs(first - top) > tolerance || Math.Abs(last - bottom) > tolerance))) return null;
-                    top = first;
-                    bottom = last;
-                }
-
-                var plate = Rectangle.FromLTRB(left, top, right, bottom);
-                var foreground = SeparateContent(data, plate, host.Scale, useLightText);
-                if (foreground is null) return null;
-                plate.Offset(host.Bounds.Location);
-                return new(host with { Bounds = plate }, foreground);
-            }
-            finally { bitmap.UnlockBits(data); }
+            // Capture the leading board and its gutter first; a wider or right-docked board needs the full window.
+            var cropWidth = Math.Min(hostWidth, (int)Math.Ceiling(1000 * host.Scale));
+            var frame = CaptureRegion(host, cropWidth, useLightText, out var foundLeadingEdge);
+            return frame ?? (cropWidth < hostWidth && !foundLeadingEdge
+                ? CaptureRegion(host, hostWidth, useLightText, out _) : null);
         }
         catch (ExternalException) { return null; }
+    }
+
+    private static Frame? CaptureRegion(ShellWindow host, int width, bool useLightText, out bool foundLeadingEdge)
+    {
+        foundLeadingEdge = false;
+        var hostWidth = host.Bounds.Width;
+        var height = host.Bounds.Height;
+        using var bitmap = new Bitmap(width, height, PixelFormat.Format32bppRgb);
+        using (var graphics = Graphics.FromImage(bitmap))
+        {
+            var dc = graphics.GetHdc();
+            try { if (!PrintWindow(host.Handle, dc, 2)) return null; }
+            finally { graphics.ReleaseHdc(dc); }
+        }
+
+        var data = bitmap.LockBits(new(Point.Empty, bitmap.Size), ImageLockMode.ReadOnly, bitmap.PixelFormat);
+        try
+        {
+            var left = width;
+            var right = 0;
+            var row = new int[width];
+            var tolerance = (int)Math.Ceiling(5 * host.Scale);
+            foreach (var y in new[] { height * 3 / 5, height * 4 / 5, height * 9 / 10 })
+            {
+                Marshal.Copy(data.Scan0 + data.Stride * y, row, 0, width);
+                var start = Array.FindIndex(row, IsPanelPixel);
+                var end = Array.FindLastIndex(row, IsPanelPixel) + 1;
+                if (start < 0 || end <= start || end - start > hostWidth * .9 ||
+                    Math.Min(start, hostWidth - end) > hostWidth / 25 ||
+                    (width < hostWidth && end >= width - 2) ||
+                    (right > 0 && (Math.Abs(start - left) > tolerance || Math.Abs(end - right) > tolerance)))
+                    return null;
+                left = start;
+                right = end;
+            }
+
+            // Wait for a substantial live frame when the board is still sliding across the display edge.
+            foundLeadingEdge = left <= hostWidth / 25;
+            var clipped = left < 4 || hostWidth - right < 4;
+            if (right - left < (clipped ? 480 : 220) * host.Scale) return null;
+
+            var top = height;
+            var bottom = 0;
+            foreach (var x in new[] { left + (right - left) / 3, left + (right - left) * 2 / 3 })
+            {
+                var first = 0;
+                while (first < height && !IsPanelPixel(Marshal.ReadInt32(data.Scan0, first * data.Stride + 4 * x))) first++;
+                var last = height;
+                while (last > first && !IsPanelPixel(Marshal.ReadInt32(data.Scan0, (last - 1) * data.Stride + 4 * x))) last--;
+                if (first < 4 || first > height / 8 || last < height * .82 ||
+                    (bottom > 0 && (Math.Abs(first - top) > tolerance || Math.Abs(last - bottom) > tolerance))) return null;
+                top = first;
+                bottom = last;
+            }
+
+            var plate = Rectangle.FromLTRB(left, top, right, bottom);
+            var foreground = SeparateContent(data, plate, host.Scale, useLightText);
+            if (foreground is null) return null;
+            plate.Offset(host.Bounds.Location);
+            return new(host with { Bounds = plate }, foreground);
+        }
+        finally { bitmap.UnlockBits(data); }
     }
 
     // PrintWindow renders the board onto black, without the desktop behind it.
@@ -91,8 +109,9 @@ internal static class WidgetBoard
         var blue = matte & 255;
         var green = (matte >> 8) & 255;
         var red = (matte >> 16) & 255;
-        if (Math.Max(red, Math.Max(green, blue)) - Math.Min(red, Math.Min(green, blue)) > 4 || green is < 12 or > 245)
-            return null;
+        // The new board theme uses a warm matte. Use the actual RGB values and let the
+        // connected edge area below validate that this is the board rather than a card.
+        if (green < 12) return null;
 
         var pixels = ArrayPool<int>.Shared.Rent(length);
         var queue = ArrayPool<int>.Shared.Rent(length);

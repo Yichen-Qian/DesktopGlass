@@ -1,7 +1,17 @@
-param([Parameter(Mandatory)] [string] $OutputDirectory)
+param([Parameter(Mandatory)] [string] $OutputDirectory, [switch] $Verify)
 
 $ErrorActionPreference = 'Stop'
 $output = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputDirectory)
+if (Test-Path -LiteralPath $output) {
+    $entry = Get-Item -LiteralPath $output -Force
+    if (!$entry.PSIsContainer -or ($entry.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+        @(Get-ChildItem -LiteralPath $output -Force).Count -ne 0) {
+        throw "The output directory must be new or empty: $output"
+    }
+}
+$parent = [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($output))
+if ($parent.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "Output parent is a reparse point." }
+$stage = [IO.Directory]::CreateDirectory((Join-Path $parent.FullName ('.desktopglass-' + [guid]::NewGuid().ToString('N'))))
 $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
 $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath |
     Select-Object -First 1
@@ -11,14 +21,45 @@ Enter-VsDevShell -VsInstallPath $vs -SkipAutomaticLocation -DevCmdArguments '-ar
 
 $source = Join-Path $PSScriptRoot 'StartMaterialSource'
 $protocol = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'MaterialProtocol.json') -Raw | ConvertFrom-Json
-$revision = [int]$protocol.Revision
+$protocolRevision = [int]$protocol.ProtocolRevision
+$componentRevision = [int]$protocol.ComponentRevision
 $panelRadius = [int]$protocol.PanelRadius
-if ($revision -le 0 -or $panelRadius -le 0) { throw 'The material protocol metadata is invalid.' }
-$build = Join-Path $PSScriptRoot 'obj\StartMaterial'
+if ($protocolRevision -ne 72 -or $componentRevision -le 0 -or $panelRadius -le 0) {
+    throw 'The material protocol metadata is invalid or unsupported.'
+}
+$wireName = [string]$protocol.FrameMapName
+$frameHeader = [int]$protocol.FrameHeaderBytes
+$mapHeader = [int]$protocol.MapHeaderBytes
+$minDimension = [int]$protocol.MinFrameDimension
+$maxDimension = [int]$protocol.MaxFrameDimension
+$taskbarMap = [string]$protocol.TaskbarMapName
+$trayMap = [string]$protocol.TrayMapName
+$targetCapacity = [int]$protocol.TargetCapacity
+if ($wireName -notmatch '^[A-Za-z0-9.]+$' -or $frameHeader -ne 16 -or $mapHeader -ne 8 -or
+    $minDimension -lt 1 -or $minDimension -gt $maxDimension -or $maxDimension -gt 2200 -or
+    $taskbarMap -notmatch '^[A-Za-z0-9]+$' -or $trayMap -notmatch '^[A-Za-z0-9]+$' -or
+    $targetCapacity -lt 1 -or $targetCapacity -gt 128) {
+    throw 'The frame protocol metadata is invalid.'
+}
+$build = Join-Path $stage.FullName 'native'
 [void][IO.Directory]::CreateDirectory($build)
-$component = Join-Path $build "DesktopGlass.StartMaterial.v$revision.dll"
+@"
+#define DG_PROTOCOL_REVISION $protocolRevision
+#define DG_COMPONENT_REVISION $componentRevision
+#define DG_PANEL_RADIUS $panelRadius
+#define DG_FRAME_MAP_NAME L"$wireName"
+#define DG_FRAME_HEADER_BYTES $frameHeader
+#define DG_MAP_HEADER_BYTES $mapHeader
+#define DG_MIN_FRAME_DIMENSION $minDimension
+#define DG_MAX_FRAME_DIMENSION $maxDimension
+#define DG_TASKBAR_MAP_NAME L"$taskbarMap"
+#define DG_TRAY_MAP_NAME L"$trayMap"
+#define DG_TARGET_CAPACITY $targetCapacity
+"@ | Set-Content -LiteralPath (Join-Path $build 'MaterialWire.generated.h') -Encoding ascii
+$component = Join-Path $build "DesktopGlass.StartMaterial.v$componentRevision.dll"
 $compileArgs = @('/nologo','/std:c++20','/utf-8','/EHsc','/O2','/MT','/LD','/DNOMINMAX',
-    "/DDG_MATERIAL_REVISION=$revision", "/DDG_PANEL_RADIUS=$panelRadius",
+    "/I$build",
+    (Join-Path $source 'ShellHost.cpp'),(Join-Path $source 'GlassFrameReader.cpp'),(Join-Path $source 'StartXamlTree.cpp'),
     (Join-Path $source 'StartMaterial.cpp'),(Join-Path $source 'GlassOptics.cpp'),(Join-Path $source 'StartGlint.cpp'),
     (Join-Path $source 'SearchGlass.cpp'),(Join-Path $source 'BackdropBlur.cpp'),(Join-Path $source 'PopupGlass.cpp'),
     'windowsapp.lib','user32.lib','gdi32.lib','dwmapi.lib','/link',
@@ -27,10 +68,30 @@ Push-Location -LiteralPath $build
 try {
     & cl.exe @compileArgs
     if ($LASTEXITCODE -ne 0) { throw "Start material build failed ($LASTEXITCODE)." }
+    if ($Verify) {
+        $testSource = Join-Path (Split-Path -Parent $PSScriptRoot) 'Tests\NativeMaterialTests.cpp'
+        & cl.exe /nologo /std:c++20 /EHsc /O2 /MT /DNOMINMAX "/I$build" "/I$source" $testSource GlassOptics.obj windowsapp.lib user32.lib gdi32.lib /Fe:NativeMaterialTests.exe
+        if ($LASTEXITCODE -ne 0) { throw "Native material test build failed ($LASTEXITCODE)." }
+        & .\NativeMaterialTests.exe
+        if ($LASTEXITCODE -ne 0) { throw "Native material tests failed ($LASTEXITCODE)." }
+    }
 } finally { Pop-Location }
 
+$release = Join-Path $stage.FullName 'release'
+$managed = Join-Path $stage.FullName 'managed'
 $publishArgs = @('publish',(Join-Path $PSScriptRoot 'DesktopGlass.csproj'),'-c','Release','-r','win-x64',
     '--self-contained','true','-p:PublishSingleFile=true','-p:IncludeNativeLibrariesForSelfExtract=true',
-    '-p:DebugType=None',"-p:StartMaterialBinary=$component",'-o',$output)
+    '-p:DebugType=None',"-p:StartMaterialBinary=$component",'--artifacts-path',$managed,'-o',$release)
 & dotnet @publishArgs
 if ($LASTEXITCODE -ne 0) { throw "DesktopGlass publish failed ($LASTEXITCODE)." }
+if (!(Test-Path -LiteralPath (Join-Path $release 'DesktopGlass.exe') -PathType Leaf)) {
+    throw "Missing published executable in $stage."
+}
+if (Test-Path -LiteralPath $output) { [IO.Directory]::Delete($output) } # Empty directories only.
+[IO.Directory]::Move($release, $output)
+$temporary = Get-Item -LiteralPath $stage.FullName -Force
+if ($temporary.Parent.FullName -eq $parent.FullName -and $temporary.Name -match '^\.desktopglass-[a-f0-9]{32}$' -and
+    !($temporary.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+    try { [IO.Directory]::Delete($temporary.FullName, $true) }
+    catch { Write-Warning "Could not remove this build's staging directory: $temporary" }
+}

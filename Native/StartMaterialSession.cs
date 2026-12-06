@@ -1,8 +1,5 @@
-using System.ComponentModel;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
-using System.Text;
-using Microsoft.Win32.SafeHandles;
 
 namespace DesktopGlass;
 
@@ -12,7 +9,7 @@ internal sealed class StartMaterialSession : NativeWindow, IDisposable
 {
     private const string PropertyPrefix = "DesktopGlass.StartMaterial.";
     private readonly ShellArea area;
-    private readonly string packageFamily, hostDirectory, hostName;
+    private readonly ShellHostConnection host;
     private bool search => area == ShellArea.Search;
     private bool taskbar => area == ShellArea.Taskbar;
     private bool flyouts => area == ShellArea.Flyouts;
@@ -21,17 +18,14 @@ internal sealed class StartMaterialSession : NativeWindow, IDisposable
     private Appearance? insetAppearance;
     private Appearance? popupAppearance;
     private Task<Process?>? connecting;
-    private Task<(ShellWindow? Panel, float? Luminance, byte[]? Glass)>? readingPanel;
+    private Task<PanelObservation>? readingPanel;
+    private long nextPanelRead;
     private Process? connected;
     private Rectangle? panelBounds;
-    private uint attemptedPid;
-    private long nextConnectionAttempt;
+    private long nextConnectionScan;
     private readonly SurfaceToneTracker automaticTone = new();
     private TextTone publishedTone;
-    private SafeFileHandle? glassMapping;
-    private IntPtr glassView;
-    private string? glassMappingPath;
-    private int glassSequence;
+    private readonly GlassFramePublisher glassFrames;
     private bool disposed;
     private bool UsesGlass => !taskbar && !flyouts;
     public bool NativeTaskbarReady => taskbar && !disposed && Handle != IntPtr.Zero &&
@@ -41,7 +35,7 @@ internal sealed class StartMaterialSession : NativeWindow, IDisposable
         Appearance? popup = null)
     {
         this.area = area;
-        (packageFamily, hostDirectory, hostName, var relay) = area switch
+        var (packageFamily, hostDirectory, hostName, relay) = area switch
         {
             ShellArea.Taskbar => ("", "", "explorer", "TaskbarMaterial"),
             ShellArea.Search => ("MicrosoftWindows.Client.CBS_cw5n1h2txyewy", "MicrosoftWindows.Client.CBS_cw5n1h2txyewy",
@@ -51,6 +45,8 @@ internal sealed class StartMaterialSession : NativeWindow, IDisposable
             _ => ("Microsoft.Windows.StartMenuExperienceHost_cw5n1h2txyewy", "Microsoft.Windows.StartMenuExperienceHost_cw5n1h2txyewy",
                 "StartMenuExperienceHost", "StartMaterial")
         };
+        host = new(area, packageFamily, hostDirectory, hostName);
+        glassFrames = new(packageFamily);
         this.appearance = appearance;
         insetAppearance = inset;
         popupAppearance = popup;
@@ -59,6 +55,7 @@ internal sealed class StartMaterialSession : NativeWindow, IDisposable
         var caption = "DesktopGlass." + relay + ".Control" + NativeMaterial.Suffix;
         CreateHandle(new CreateParams { Caption = caption,
             Style = unchecked((int)0x80000000), ExStyle = 0x08000080 });
+        PublishMode();
         timer.Tick += (_, _) => Update();
         timer.Start();
     }
@@ -88,111 +85,80 @@ internal sealed class StartMaterialSession : NativeWindow, IDisposable
         if (connecting is { IsCompleted: true } finished)
         {
             if (finished.IsCompletedSuccessfully) connected = finished.Result;
+            else if (finished.Exception is { } error)
+            {
+                Trace.TraceWarning($"DesktopGlass {area} connection: {error.GetBaseException().Message}");
+                nextConnectionScan = Environment.TickCount64 + 1000;
+            }
             connecting = null;
             if (connected is not null) PublishMode();
         }
         if (connected is { HasExited: true })
         {
-            CloseGlassMapping();
+            glassFrames.Close();
             connected.Dispose();
             connected = null;
             panelBounds = null;
+            if (readingPanel is { } previous) ObserveDiscarded(previous, "panel discovery");
+            readingPanel = null;
+            nextPanelRead = 0;
         }
-        if (connected is null && connecting is null) connecting = Task.Run(ConnectVisiblePanel);
+        if (connected is null && connecting is null && Environment.TickCount64 >= nextConnectionScan)
+        {
+            nextConnectionScan = Environment.TickCount64 + 125;
+            connecting = Task.Run(host.ConnectVisiblePanel);
+        }
         if (connected is null) return;
         if (readingPanel is { IsCompleted: true } observed)
         {
-            var (panel, luminance, frame) = observed.IsCompletedSuccessfully ? observed.Result : default;
-            var bounds = panel is not null && ShellReader.OwnerProcessId(panel.Handle) == (uint)connected.Id
-                ? (Rectangle?)panel.Bounds : null;
-            if (bounds != panelBounds)
-            {
-                automaticTone.Observe(null, Environment.TickCount64);
-                panelBounds = bounds;
-                PublishMode();
-            }
-            if (!flyouts && appearance.TextTone == TextTone.Auto)
-            {
-                var tone = automaticTone.Observe(bounds.HasValue ? luminance : null, Environment.TickCount64);
-                if (tone != publishedTone && Set("BackdropTone", (int)tone)) publishedTone = tone;
-            }
-            if (!taskbar && bounds.HasValue && frame is not null)
-                PublishGlass(frame);
             readingPanel = null;
+            if (observed.IsCompletedSuccessfully) ApplyObservation(observed.Result);
+            else
+            {
+                if (observed.Exception is { } error)
+                    Trace.TraceWarning($"DesktopGlass {area} panel discovery: {error.GetBaseException().Message}");
+                nextPanelRead = Environment.TickCount64 + 375;
+            }
         }
-        if (readingPanel is null)
+        if (readingPanel is null && Environment.TickCount64 >= nextPanelRead)
         {
             var automatic = appearance.TextTone == TextTone.Auto;
-            readingPanel = Task.Run<(ShellWindow? Panel, float? Luminance, byte[]? Glass)>(() =>
+            readingPanel = Task.Run(() =>
             {
-                var panel = ReadPanel();
-                if (panel is null || !flyouts && !ShellReader.OwnsPoint(panel,
-                    new(panel.Bounds.Left + panel.Bounds.Width / 2, panel.Bounds.Top + panel.Bounds.Height / 2)))
-                    return (panel, null, null);
-                return (panel, automatic && !flyouts ? BackdropCapture.Sample(panel.Bounds) : null,
-                    taskbar ? null : BackdropCapture.CaptureGlass(panel));
+                var panel = host.ReadPanel();
+                var exposed = panel is not null && (flyouts || ShellReader.OwnsPoint(panel,
+                    new(panel.Bounds.Left + panel.Bounds.Width / 2, panel.Bounds.Top + panel.Bounds.Height / 2)));
+                return PanelObservation.Read(panel, exposed,
+                    automatic && !flyouts ? BackdropCapture.Sample : null,
+                    taskbar ? null : BackdropCapture.CaptureGlass);
             });
         }
     }
 
-    private void PublishGlass(byte[] frame)
+    private void ApplyObservation(PanelObservation observation)
     {
-        if (glassView == IntPtr.Zero)
+        var (panel, luminance, frame, captureFailed) = observation;
+        var now = Environment.TickCount64;
+        if (captureFailed) nextPanelRead = now + 375;
+        var bounds = panel is not null && ShellReader.OwnerProcessId(panel.Handle) == (uint)connected!.Id
+            ? (Rectangle?)panel.Bounds : null;
+        if (bounds != panelBounds)
         {
-            if (glassMappingPath is null)
-            {
-                if (NativeMaterial.DeriveAppContainerSidFromAppContainerName(packageFamily, out var package) < 0) return;
-                try
-                {
-                    var path = new StringBuilder(512);
-                    if (!GetAppContainerNamedObjectPath(IntPtr.Zero, package, (uint)path.Capacity, path, out _))
-                    {
-                        Set("GlassTransport", -100 - Marshal.GetLastWin32Error());
-                        return;
-                    }
-                    glassMappingPath = path + @"\DesktopGlass.EdgePixels" + NativeMaterial.Suffix;
-                }
-                finally { NativeMaterial.FreeSid(package); }
-            }
-            var mapping = OpenFileMapping(2, false, glassMappingPath);
-            if (mapping.IsInvalid)
-            {
-                Set("GlassTransport", -1000 - Marshal.GetLastWin32Error());
-                mapping.Dispose();
-                return;
-            }
-            var view = MapViewOfFile(mapping, 2, 0, 0, UIntPtr.Zero);
-            if (view == IntPtr.Zero) { mapping.Dispose(); return; }
-            glassMapping = mapping;
-            glassView = view;
+            automaticTone.Observe(null, now);
+            panelBounds = bounds;
+            PublishMode();
         }
-        Marshal.WriteInt32(glassView, unchecked(++glassSequence));
-        Thread.MemoryBarrier();
-        Marshal.WriteInt32(glassView, 4, frame.Length);
-        Marshal.Copy(frame, 0, glassView + 8, frame.Length);
-        Thread.MemoryBarrier();
-        Marshal.WriteInt32(glassView, unchecked(++glassSequence));
-        Set("GlassTransport", frame.Length);
+        if (!flyouts && appearance.TextTone == TextTone.Auto)
+        {
+            var tone = automaticTone.Observe(bounds.HasValue ? luminance : null, now);
+            if (tone != publishedTone && Set("BackdropTone", (int)tone)) publishedTone = tone;
+        }
+        if (!taskbar && bounds.HasValue && frame is not null)
+        {
+            var status = glassFrames.Publish(frame);
+            if (status != 0) Set("GlassTransport", status);
+        }
     }
-
-    private void CloseGlassMapping()
-    {
-        if (glassView != IntPtr.Zero) UnmapViewOfFile(glassView);
-        glassView = IntPtr.Zero;
-        glassMapping?.Dispose();
-        glassMapping = null;
-    }
-
-    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    private static extern bool GetAppContainerNamedObjectPath(IntPtr token, IntPtr sid, uint length,
-        StringBuilder path, out uint actualLength);
-    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
-    private static extern SafeFileHandle OpenFileMapping(uint access, bool inherit, string name);
-    [DllImport("kernel32.dll", SetLastError = true)]
-    private static extern IntPtr MapViewOfFile(SafeFileHandle file, uint access, uint offsetHigh, uint offsetLow, UIntPtr size);
-    [DllImport("kernel32.dll")]
-    private static extern bool UnmapViewOfFile(IntPtr address);
 
     private void PublishMode()
     {
@@ -248,114 +214,31 @@ internal sealed class StartMaterialSession : NativeWindow, IDisposable
     [DllImport("user32.dll", CharSet = CharSet.Unicode)]
     private static extern IntPtr GetProp(IntPtr window, string name);
 
-    private ShellWindow? ReadPanel() => area switch
-    {
-        ShellArea.Taskbar => ShellReader.ReadVisiblePrimaryTaskbar(),
-        ShellArea.Flyouts => ShellReader.ReadVisibleSystemPanel(),
-        ShellArea.Search => ShellReader.ReadVisibleSearch(),
-        _ => ShellReader.ReadVisibleStart()
-    };
-
-    private async Task<Process?> ConnectVisiblePanel()
-    {
-        var panel = ReadPanel();
-        if (panel is null) return null;
-        var pid = ShellReader.OwnerProcessId(panel.Handle);
-        var now = Environment.TickCount64;
-        if (pid == 0 || (pid == attemptedPid && now < nextConnectionAttempt)) return null;
-        attemptedPid = pid;
-        nextConnectionAttempt = now + 5000;
-        Process? start = null;
-        try
-        {
-            start = Process.GetProcessById((int)pid);
-            var windows = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
-            var expected = taskbar ? Path.Combine(windows, "explorer.exe") :
-                Path.Combine(windows, "SystemApps", hostDirectory, hostName + ".exe");
-            using var current = Process.GetCurrentProcess();
-            if (start.SessionId != current.SessionId || !SamePath(start.MainModule?.FileName, expected))
-                return null;
-
-            if (NativeMaterial.Provision(packageFamily) is not { } path) return null;
-            var loaded = FindComponent(start, path);
-            if (!loaded)
-            {
-                var library = NativeLibrary.Load(path);
-                try
-                {
-                    var connect = Marshal.GetDelegateForFunctionPointer<ConnectMaterial>(
-                        NativeLibrary.GetExport(library, "ConnectStartMaterial"));
-                    Marshal.ThrowExceptionForHR(connect(pid));
-                }
-                finally { NativeLibrary.Free(library); }
-                for (var attempt = 0; attempt < 8 && !start.HasExited; attempt++)
-                {
-                    await Task.Delay(225).ConfigureAwait(false);
-                    if (FindComponent(start, path))
-                    {
-                        loaded = true;
-                        break;
-                    }
-                }
-            }
-            if (!loaded) return null;
-            var connection = start;
-            start = null;
-            return connection;
-        }
-        catch (Exception error) when (error is IOException or UnauthorizedAccessException or Win32Exception
-            or InvalidOperationException or COMException or ArgumentException or DllNotFoundException
-            or EntryPointNotFoundException or BadImageFormatException)
-        {
-            Trace.TraceWarning($"Start menu material: {error.Message}");
-            return null;
-        }
-        finally { start?.Dispose(); }
-    }
-
-    private bool FindComponent(Process start, string path)
-    {
-        start.Refresh();
-        foreach (ProcessModule module in start.Modules)
-        {
-            using (module)
-            {
-                if (module.ModuleName.StartsWith("windows-11-start-menu-styler_", StringComparison.OrdinalIgnoreCase))
-                    throw new InvalidOperationException("An existing Start Menu Styler session owns the menu.");
-                if (taskbar && (module.ModuleName.StartsWith("windows-11-taskbar-styler_", StringComparison.OrdinalIgnoreCase) ||
-                    string.Equals(module.ModuleName, "ExplorerTAP.dll", StringComparison.OrdinalIgnoreCase)))
-                    throw new InvalidOperationException("An existing taskbar styler owns the taskbar.");
-                if (!string.Equals(module.ModuleName, NativeMaterial.ComponentName, StringComparison.OrdinalIgnoreCase)) continue;
-                if (!SamePath(module.FileName, path) || !NativeMaterial.HasExpectedImage(module.FileName))
-                    throw new InvalidOperationException("An incompatible DesktopGlass Start component is already loaded.");
-                return true;
-            }
-        }
-        return false;
-    }
-
-    private static bool SamePath(string? first, string second) =>
-        string.Equals(first, second, StringComparison.OrdinalIgnoreCase);
-
     public void Dispose()
     {
         if (disposed) return;
         disposed = true;
         timer.Dispose();
-        CloseGlassMapping();
+        glassFrames.Close();
         if (Handle != IntPtr.Zero)
         {
             RemoveProp(Handle, PropertyPrefix + "Mode");
             DestroyHandle();
         }
         connected?.Dispose();
+        if (readingPanel is { } reading) ObserveDiscarded(reading, "panel discovery");
         if (connecting is { } pending)
-            _ = pending.ContinueWith(task => task.Result?.Dispose(), CancellationToken.None,
-                TaskContinuationOptions.OnlyOnRanToCompletion, TaskScheduler.Default);
+            _ = pending.ContinueWith(task =>
+            {
+                if (task.IsCompletedSuccessfully) task.Result?.Dispose();
+                else if (task.Exception is { } error)
+                    Trace.TraceWarning($"DesktopGlass discarded connection: {error.GetBaseException().Message}");
+            }, TaskScheduler.Default);
     }
 
-    [UnmanagedFunctionPointer(CallingConvention.Winapi)]
-    private delegate int ConnectMaterial(uint processId);
+    private static void ObserveDiscarded(Task task, string operation) => _ = task.ContinueWith(failed =>
+        Trace.TraceWarning($"DesktopGlass discarded {operation}: {failed.Exception!.GetBaseException().Message}"),
+        CancellationToken.None, TaskContinuationOptions.OnlyOnFaulted, TaskScheduler.Default);
 
     [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     private static extern bool SetProp(IntPtr window, string key, IntPtr value);

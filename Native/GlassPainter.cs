@@ -18,26 +18,97 @@ internal static class GlassPainter
         return rect;
     }
 
-    public static Bitmap MakeRims(ShellWindow window, Appearance appearance, Point pointer, GlassFinish finish, bool widgetBody)
+    internal sealed record RimFrame(Bitmap Material, Bitmap Backdrop, Rectangle CaptureBounds) : IDisposable
+    {
+        public void Dispose()
+        {
+            Material.Dispose();
+            Backdrop.Dispose();
+        }
+    }
+
+    public static RimFrame? CaptureRims(ShellWindow window, Appearance appearance)
+    {
+        if (CaptureBackdrop(window) is not { } capture) return null;
+        return BuildRimFrame(window, appearance, capture.Image, capture.Bounds);
+    }
+
+    // Takes ownership of the captured backdrop, including when the renderer rejects it.
+    internal static RimFrame? BuildRimFrame(ShellWindow window, Appearance appearance, Bitmap backdrop, Rectangle bounds)
+    {
+        Bitmap? material = null;
+        var transferred = false;
+        try
+        {
+            material = new Bitmap(window.Bounds.Width, window.Bounds.Height, PixelFormat.Format32bppPArgb);
+            if (!PaintRim(material, backdrop, window, bounds, Point.Empty, GlassFinish.Highlight, appearance))
+                return null;
+            var result = new RimFrame(material, backdrop, bounds);
+            transferred = true;
+            return result;
+        }
+        finally
+        {
+            if (!transferred)
+            {
+                material?.Dispose();
+                backdrop.Dispose();
+            }
+        }
+    }
+
+    private static (Bitmap Image, Rectangle Bounds)? CaptureBackdrop(ShellWindow window)
+    {
+        var margin = (int)Math.Ceiling(32 * window.Scale);
+        var bounds = Rectangle.Intersect(Rectangle.Inflate(window.Bounds, margin, margin),
+            Screen.FromRectangle(window.Bounds).Bounds);
+        if (!bounds.Contains(window.Bounds)) return null;
+
+        // SRCCOPY omits our layered windows. Keep the sampled background separate from pointer rendering.
+        var image = new Bitmap(bounds.Width, bounds.Height, PixelFormat.Format32bppRgb);
+        try
+        {
+            using var capture = Graphics.FromImage(image);
+            capture.CopyFromScreen(bounds.Location, Point.Empty, bounds.Size, CopyPixelOperation.SourceCopy);
+            return (image, bounds);
+        }
+        catch (Exception error) when (error is System.ComponentModel.Win32Exception or System.Runtime.InteropServices.ExternalException)
+        {
+            image.Dispose();
+            System.Diagnostics.Trace.TraceWarning($"DesktopGlass rim capture: {error.Message}");
+            return null;
+        }
+    }
+
+    public static Bitmap? MakeRims(ShellWindow window, Appearance appearance, Point pointer, GlassFinish finish, bool widgetBody)
     {
         var size = window.Bounds.Size;
         var output = new Bitmap(size.Width, size.Height, PixelFormat.Format32bppPArgb);
-        var margin = (int)Math.Ceiling(32 * window.Scale);
-        var captureBounds = Rectangle.Intersect(Rectangle.Inflate(window.Bounds, margin, margin),
-            Screen.FromRectangle(window.Bounds).Bounds);
-        if (!captureBounds.Contains(window.Bounds)) return output;
-
-        // GDI capture without CAPTUREBLT excludes layered windows. Pixels stay in memory.
-        using var source = new Bitmap(captureBounds.Width, captureBounds.Height, PixelFormat.Format32bppRgb);
-        using (var capture = Graphics.FromImage(source))
+        try
         {
-            try { capture.CopyFromScreen(captureBounds.Location, Point.Empty, captureBounds.Size, CopyPixelOperation.SourceCopy); }
-            catch (System.ComponentModel.Win32Exception) { return output; }
+            if (CaptureBackdrop(window) is not { } capture) return null;
+            using var source = capture.Image;
+            if (!PaintRim(output, source, window, capture.Bounds, pointer, finish, appearance)) return null;
+            if (widgetBody) DrawWidgetBody(output, source, window, capture.Bounds, appearance);
+            var result = output;
+            output = null;
+            return result;
         }
-        NativeGlassRenderer.Render(output, source, window.Bounds, captureBounds, window.Scale, CornerRadius(window),
-            pointer, finish, appearance);
-        if (widgetBody) DrawWidgetBody(output, source, window, captureBounds, appearance);
-        return output;
+        finally { output?.Dispose(); }
+    }
+
+    public static bool PaintRim(Bitmap output, Bitmap backdrop, ShellWindow window, Rectangle captureBounds,
+        Point pointer, GlassFinish finish, Appearance appearance, Rectangle? dirty = null) =>
+        NativeGlassRenderer.Render(output, backdrop, window.Bounds, captureBounds, window.Scale, CornerRadius(window),
+            pointer, finish, appearance, dirty);
+
+    public static Rectangle PointerRimBounds(ShellWindow window, Point pointer)
+    {
+        var size = window.Bounds.Size;
+        var reach = (int)Math.Ceiling(Math.Clamp(Math.Min(size.Width, size.Height) * .64f,
+            33 * window.Scale, 98 * window.Scale)) + 1;
+        return Clip(Rectangle.FromLTRB(pointer.X - reach, pointer.Y - reach, pointer.X + reach, pointer.Y + reach),
+            new(Point.Empty, size));
     }
 
     public static bool IsNearRim(ShellWindow window, Point pointer) =>
@@ -89,6 +160,19 @@ internal static class GlassPainter
         canvas.DrawImageUnscaled(body, 0, 0);
     }
 
+    public static Rectangle ControlGlintBounds(ShellWindow window, ShellControl[] controls, Point mouse)
+    {
+        var affected = Rectangle.Empty;
+        foreach (var control in controls)
+        {
+            var box = Local(control.Bounds, window.Bounds.Location);
+            if (Distance(box, mouse, 7 * window.Scale) >= 21 * window.Scale) continue;
+            var padded = Rectangle.Inflate(box, 2, 2);
+            affected = affected.IsEmpty ? padded : Rectangle.Union(affected, padded);
+        }
+        return Clip(affected, SurfaceBounds(window));
+    }
+
     public static void PaintGlints(Graphics graphics, ShellWindow window, ShellControl[] controls, Appearance appearance, Point mouse)
     {
         graphics.SmoothingMode = SmoothingMode.AntiAlias;
@@ -109,6 +193,12 @@ internal static class GlassPainter
             DrawLocal(graphics, box, mouse, radius, (int)opacity, cornerRadius, 1.25f * window.Scale, appearance);
         }
 
+    }
+
+    private static Rectangle Clip(Rectangle rect, Rectangle bounds)
+    {
+        var clipped = Rectangle.Intersect(rect, bounds);
+        return clipped.Width > 0 && clipped.Height > 0 ? clipped : Rectangle.Empty;
     }
 
     private static double Distance(Rectangle box, Point point, double radius)

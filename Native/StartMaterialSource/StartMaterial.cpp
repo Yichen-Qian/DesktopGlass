@@ -17,6 +17,9 @@
 #include "BackdropBlur.h"
 #include "PopupGlass.h"
 #include "SearchGlass.h"
+#include "ShellHost.h"
+#include "GlassFrameReader.h"
+#include "StartXamlTree.h"
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -30,112 +33,26 @@
 namespace xaml = winrt::Windows::UI::Xaml;
 namespace foundation = winrt::Windows::Foundation;
 namespace animation = xaml::Media::Animation;
+using namespace shell_host;
+using namespace start_xaml;
 
 namespace {
 
 constexpr CLSID classId{0x2b5bb2a6, 0x2e33, 0x4db1, {0x9c, 0x03, 0x3b, 0x97, 0x84, 0xd0, 0xe8, 0x63}};
-constexpr wchar_t startControlTitle[] = L"DesktopGlass.StartMaterial.Control" DG_MATERIAL_SUFFIX;
-constexpr wchar_t searchControlTitle[] = L"DesktopGlass.SearchMaterial.Control" DG_MATERIAL_SUFFIX;
-constexpr wchar_t taskbarControlTitle[] = L"DesktopGlass.TaskbarMaterial.Control" DG_MATERIAL_SUFFIX;
-constexpr wchar_t flyoutControlTitle[] = L"DesktopGlass.FlyoutMaterial.Control" DG_MATERIAL_SUFFIX;
-constexpr wchar_t frameClass[] = L"DesktopGlass.EdgePixels" DG_MATERIAL_SUFFIX;
-constexpr wchar_t modeProperty[] = L"DesktopGlass.StartMaterial.Mode";
-constexpr wchar_t startRelativePath[] =
-    L"\\SystemApps\\Microsoft.Windows.StartMenuExperienceHost_cw5n1h2txyewy\\StartMenuExperienceHost.exe";
-constexpr wchar_t searchRelativePath[] =
-    L"\\SystemApps\\MicrosoftWindows.Client.CBS_cw5n1h2txyewy\\SearchHost.exe";
-constexpr wchar_t taskbarRelativePath[] = L"\\explorer.exe";
-constexpr wchar_t flyoutRelativePath[] = L"\\SystemApps\\ShellExperienceHost_cw5n1h2txyewy\\ShellExperienceHost.exe";
 const int moduleAnchor = 0;
 
-bool MatchesHost(HANDLE process, wchar_t const* relativePath)
-{
-    wchar_t image[1024]{}, windows[MAX_PATH]{};
-    DWORD imageLength = static_cast<DWORD>(std::size(image));
-    auto windowsLength = GetWindowsDirectoryW(windows, static_cast<UINT>(std::size(windows)));
-    if (!windowsLength || windowsLength >= std::size(windows) ||
-        !QueryFullProcessImageNameW(process, 0, image, &imageLength)) return false;
-    std::wstring expected(windows, windowsLength);
-    expected += relativePath;
-    return CompareStringOrdinal(image, imageLength, expected.c_str(), -1, TRUE) == CSTR_EQUAL;
-}
-
-bool IsPanelHost(HANDLE process)
-{
-    return MatchesHost(process, startRelativePath) || MatchesHost(process, searchRelativePath) ||
-        MatchesHost(process, taskbarRelativePath) || MatchesHost(process, flyoutRelativePath);
-}
-
-bool SearchHost()
-{
-    static const auto result = MatchesHost(GetCurrentProcess(), searchRelativePath);
-    return result;
-}
-
-bool TaskbarHost()
-{
-    static const auto result = MatchesHost(GetCurrentProcess(), taskbarRelativePath);
-    return result;
-}
-
-bool FlyoutHost()
-{
-    static const auto result = MatchesHost(GetCurrentProcess(), flyoutRelativePath);
-    return result;
-}
-
-HWND FindRelay() { return FindWindowW(nullptr, TaskbarHost() ? taskbarControlTitle : SearchHost() ? searchControlTitle :
-    FlyoutHost() ? flyoutControlTitle : startControlTitle); }
-
-enum class Mode { System, ClearLight, Acrylic, Lens, Highlight, Tracking };
 enum class Role { Background, Overlay, Label, ChromeFill, FolderPanel, FolderPreview, Decoration, PanelRadius,
     FolderStroke, GlassStroke, GlassShadow, AllAppsFill, AlphabetFill, ScrollTrack, ScrollThumb,
     TaskbarBody, TaskbarStroke, TrayPanel };
-enum class Tone { Auto, Light, Dark };
 
 constexpr winrt::Windows::UI::Color light{255, 250, 251, 253};
 constexpr winrt::Windows::UI::Color dark{255, 18, 24, 34};
-constexpr unsigned int panelHitFill = 0x03000000;
+constexpr auto panelHitFill = glass_optics::ClearHitFill;
 
 bool Glass(Mode mode) { return mode >= Mode::Lens; }
 
 bool Folder(Role role) { return role == Role::FolderPanel || role == Role::FolderPreview; }
 bool InsetMaterial(Role role) { return Folder(role) || role == Role::ScrollTrack || role == Role::ScrollThumb || role == Role::TrayPanel; }
-
-int ReadControl(HWND relay, wchar_t const* name)
-{
-    return static_cast<int>(reinterpret_cast<INT_PTR>(GetPropW(relay, name)));
-}
-
-popup_glass::Appearance ReadPopupAppearance(HWND relay, bool popup)
-{
-    const auto read = [&](wchar_t const* panelKey, wchar_t const* popupKey) {
-        return ReadControl(relay, popup ? popupKey : panelKey);
-    };
-    const auto transparency = read(L"DesktopGlass.StartMaterial.PanelTransparency", L"DesktopGlass.StartMaterial.PopupTransparency");
-    const auto refraction = read(L"DesktopGlass.StartMaterial.PanelRefraction", L"DesktopGlass.StartMaterial.PopupRefraction");
-    const auto blur = read(L"DesktopGlass.StartMaterial.PanelBlur", L"DesktopGlass.StartMaterial.PopupBlur");
-    const auto body = read(L"DesktopGlass.StartMaterial.PanelBodyOpacity", L"DesktopGlass.StartMaterial.PopupBodyOpacity");
-    const auto material = read(L"DesktopGlass.StartMaterial.PanelMaterial", L"DesktopGlass.StartMaterial.PopupMaterial");
-    const auto text = read(L"DesktopGlass.StartMaterial.PanelTextTone", L"DesktopGlass.StartMaterial.PopupTextTone");
-    const auto tint = read(L"DesktopGlass.StartMaterial.PanelTint", L"DesktopGlass.StartMaterial.PopupTint");
-    return {1.f - std::clamp(transparency - 1, 0, 100) / 100.f,
-        std::clamp(refraction - 1, 0, 100) / 100.f, std::clamp(blur - 1, 0, 30),
-        std::clamp(body - 1, 0, 100), std::clamp(material - 1, 0, 4), text, static_cast<unsigned int>(tint)};
-}
-
-Mode GetMode(HWND relay)
-{
-    const auto value = ReadControl(relay, modeProperty);
-    return value > 0 && value <= static_cast<int>(Mode::Tracking) ? static_cast<Mode>(value) : Mode::System;
-}
-
-Tone GetTone(HWND relay)
-{
-    auto value = ReadControl(relay, L"DesktopGlass.StartMaterial.TextTone");
-    if (!value) value = ReadControl(relay, L"DesktopGlass.StartMaterial.BackdropTone");
-    return value >= 0 && value <= static_cast<int>(Tone::Dark) ? static_cast<Tone>(value) : Tone::Auto;
-}
 
 bool PanelBounds(xaml::FrameworkElement const& border, HWND relay, RECT& bounds, float& scale)
 {
@@ -185,159 +102,6 @@ bool OverflowBounds(xaml::Controls::Border const& border, RECT& bounds, float& s
         return true;
     }
     return false;
-}
-
-bool IsNavigationGlyph(xaml::FrameworkElement const& element)
-{
-    if (element.Name() == L"WindowsUpdatePendingReminder" || element.Name() == L"IconOverlay") return false;
-    auto parent = xaml::Media::VisualTreeHelper::GetParent(element);
-    for (int level = 0; parent && level < 14; ++level)
-    {
-        if (auto control = parent.try_as<xaml::FrameworkElement>())
-        {
-            const auto name = control.Name();
-            if (name == L"NavigationPanePlacesListView" || name == L"PowerButton") return true;
-        }
-        parent = xaml::Media::VisualTreeHelper::GetParent(parent);
-    }
-    return false;
-}
-
-bool InSearchField(xaml::FrameworkElement const& element)
-{
-    xaml::DependencyObject parent = element;
-    for (int level = 0; parent && level < 9; ++level)
-    {
-        if (auto control = parent.try_as<xaml::FrameworkElement>())
-        {
-            const auto name = control.Name();
-            if (name == L"SearchBoxToggleButton" || name == L"StartMenuSearchBox" || name == L"SearchTextBox" ||
-                name == L"SearchBoxControl" || std::wstring_view(winrt::get_class_name(control)).ends_with(L".SearchBoxToggleButton"))
-                return true;
-        }
-        parent = xaml::Media::VisualTreeHelper::GetParent(parent);
-    }
-    return false;
-}
-
-template <typename Predicate>
-xaml::FrameworkElement FindAncestor(xaml::DependencyObject element, Predicate matches)
-{
-    for (int depth = 0; element && depth < 32; ++depth)
-    {
-        const auto control = element.try_as<xaml::FrameworkElement>();
-        if (control && matches(control)) return control;
-        element = xaml::Media::VisualTreeHelper::GetParent(element);
-    }
-    return nullptr;
-}
-
-bool IsExpandedFolder(xaml::FrameworkElement const& control)
-{
-    const auto className = winrt::get_class_name(control);
-    return std::wstring_view(className).ends_with(L".ExpandedFolderList") || control.Name() == L"StartFolderModal";
-}
-
-bool IsExpandedPlate(xaml::Controls::Border const& border)
-{
-    using xaml::Media::VisualTreeHelper;
-    const auto parent = VisualTreeHelper::GetParent(border).try_as<xaml::FrameworkElement>();
-    const auto folder = parent && parent.Name() == L"Root" ? VisualTreeHelper::GetParent(parent).try_as<xaml::FrameworkElement>() : parent;
-    return folder && IsExpandedFolder(folder) && !border.Child() &&
-        (border.Name().empty() || border.Name() == L"FolderBackground");
-}
-
-xaml::FrameworkElement AllAppsRow(xaml::FrameworkElement const& element)
-{
-    xaml::FrameworkElement row{nullptr};
-    xaml::DependencyObject parent = element;
-    for (int depth = 0; parent && depth < 14; ++depth)
-    {
-        if (auto control = parent.try_as<xaml::FrameworkElement>())
-        {
-            const auto className = winrt::get_class_name(control);
-            const std::wstring_view type(className);
-            if (type.ends_with(L".AllAppsGridListViewItem") || type.ends_with(L".AllAppsZoomListViewItem") ||
-                type.ends_with(L".AllAppsListViewItem")) return control;
-            if (!row && (control.try_as<xaml::Controls::ListViewItem>() || control.try_as<xaml::Controls::GridViewItem>()))
-                row = control;
-            const auto name = control.Name();
-            if (row && (name == L"AllAppsGrid" || name == L"AppsList" || name == L"ZoomAppsList" || name == L"AllAppsRoot"))
-                return row;
-        }
-        parent = xaml::Media::VisualTreeHelper::GetParent(parent);
-    }
-    return nullptr;
-}
-
-bool StartActionName(std::wstring_view name)
-{
-    return name == L"ExpandedFolderNameTextBox" || name == L"ShowAllAppsButton" || name == L"CloseAllAppsButton" ||
-        name == L"ViewSelectionButton";
-}
-
-bool InStartAction(xaml::FrameworkElement const& element)
-{
-    xaml::DependencyObject parent = element;
-    for (int depth = 0; parent && depth < 7; ++depth)
-    {
-        if (const auto control = parent.try_as<xaml::FrameworkElement>(); control && StartActionName(control.Name())) return true;
-        parent = xaml::Media::VisualTreeHelper::GetParent(parent);
-    }
-    return false;
-}
-
-xaml::Controls::Button AppGroupHeading(xaml::FrameworkElement const& part)
-{
-    if (part.Name() != L"Border" || !part.try_as<xaml::Controls::Border>()) return nullptr;
-    const auto parent = xaml::Media::VisualTreeHelper::GetParent(part).try_as<xaml::Controls::Button>();
-    return parent && parent.Name() == L"Header" && AllAppsRow(parent) ? parent : nullptr;
-}
-
-bool InAlphabetIndex(xaml::FrameworkElement const& part)
-{
-    return static_cast<bool>(FindAncestor(part, [](auto const& element) {
-        const auto name = element.Name();
-        const auto className = winrt::get_class_name(element);
-        return name == L"ZoomedOutPresenter" || name == L"ZoomAppsList" ||
-            std::wstring_view(className).ends_with(L".AllAppsZoomListViewItem");
-    }));
-}
-
-std::pair<xaml::FrameworkElement, glass_optics::GlintShape> SelectionTarget(xaml::FrameworkElement const& part)
-{
-    using glass_optics::GlintShape;
-    const auto name = part.Name();
-    if (name == L"BorderBackground")
-        return {AllAppsRow(part), GlintShape::ListRow};
-    if (const auto heading = AppGroupHeading(part))
-        return {heading, GlintShape::ListRow};
-
-    if (name == L"BackgroundBorder" || name == L"PointerOverBackground" || name == L"HoverBackground")
-    {
-        auto owner = FindAncestor(part, [](auto const& control) {
-            const auto type = winrt::get_class_name(control);
-            return control.template try_as<xaml::Controls::GridViewItem>() ||
-                std::wstring_view(type).ends_with(L".NavigationPaneButton") ||
-                (std::wstring_view(type).ends_with(L".AppListViewItem") && IsNavigationGlyph(control));
-        });
-        return {owner, owner.try_as<xaml::Controls::GridViewItem>() ? GlintShape::Tile : GlintShape::Button};
-    }
-
-    if (name == L"BorderElement" || (name == L"ContentPresenter" && part.try_as<xaml::Controls::ContentPresenter>()))
-    {
-        auto owner = FindAncestor(part, [&](auto const& control) {
-            const auto target = control.Name();
-            return name == L"BorderElement" ? target == L"ExpandedFolderNameTextBox" || target == L"SearchBoxToggleButton" ||
-                target == L"StartMenuSearchBox" :
-                target == L"ShowAllAppsButton" || target == L"CloseAllAppsButton" || target == L"ViewSelectionButton";
-        });
-        return {owner, owner && owner.Name() != L"ExpandedFolderNameTextBox" && name == L"BorderElement" ?
-            GlintShape::Search : GlintShape::Button};
-    }
-
-    if (part.try_as<xaml::Controls::Primitives::ListViewItemPresenter>()) return {AllAppsRow(part), GlintShape::ListRow};
-    return {nullptr, GlintShape::None};
 }
 
 glass_optics::Settings InsetSettings(HWND relay, bool tray, bool darkBase)
@@ -478,6 +242,12 @@ struct Property
         labelTone = tone;
     }
 
+    bool SearchFieldFill(xaml::FrameworkElement const& control) const
+    {
+        return SearchHost() && (role == Role::ChromeFill || (role == Role::Decoration &&
+            (control.Name() == L"TaskbarSearchBackground" || InSearchField(control))));
+    }
+
     void Update(Mode mode, Tone tone)
     {
         auto control = element.get();
@@ -485,7 +255,9 @@ struct Property
         Restore(control);
         if (mode == Mode::System) return;
         if (searchDescendant && !InSearchField(control)) return;
-        if ((role == Role::PanelRadius || role == Role::GlassStroke || role == Role::GlassShadow) && !Glass(mode)) return;
+        // Keep the native search field readable until the sampled foreground is available.
+        if (tone == Tone::Auto && SearchFieldFill(control)) return;
+        if (role == Role::PanelRadius && !Glass(mode)) return;
         if (role == Role::Label)
         {
             if (tone != Tone::Auto && (!navigationGlyph || IsNavigationGlyph(control))) SetLabel(control, tone);
@@ -526,7 +298,7 @@ struct Property
     {
         auto control = element.get();
         if (!control || !control.IsLoaded()) return;
-        if ((role == Role::PanelRadius || role == Role::GlassStroke || role == Role::GlassShadow) && !Glass(mode)) return;
+        if (role == Role::PanelRadius && !Glass(mode)) return;
         if (!applied) { Update(mode, Tone::Auto); return; }
         if (InsetMaterial(role) || role == Role::ChromeFill || role == Role::AlphabetFill) KeepStateBrush(control);
 
@@ -579,7 +351,8 @@ struct Property
         ApplyBlur(border, settings.blur, static_cast<float>(border.CornerRadius().TopLeft));
         auto image = applied.as<xaml::Media::ImageBrush>();
         if (optics->Render(bounds, scale, static_cast<float>(border.CornerRadius().TopLeft) * scale,
-            pointer, finish, settings, source) && image.ImageSource() != optics->Bitmap()) image.ImageSource(optics->Bitmap());
+            pointer, finish, settings, source, true) &&
+            image.ImageSource() != optics->Bitmap()) image.ImageSource(optics->Bitmap());
     }
 
     void PaintInset(HWND relay, xaml::FrameworkElement const& panel, RECT panelBounds, float scale,
@@ -653,12 +426,11 @@ struct ThreadStyle
     ULONGLONG nextTraySample = 0;
     Mode mode = Mode::System;
     Tone preferredTone = Tone::Auto;
+    bool pollingInitialized = false;
+    ULONGLONG bootstrapUntil = 0;
     ULONGLONG nextSample = 0;
     ULONGLONG nextTextRefresh = 0;
-    glass_optics::Backdrop backdrop;
-    winrt::handle mapping;
-    void* mappedPixels = nullptr;
-    LONG lastGlassSequence = 0;
+    GlassFrameReader frameReader;
     bool folderWasOpen = false;
     Tone folderTone = Tone::Auto;
     ULONGLONG folderToneSince = 0;
@@ -683,11 +455,10 @@ struct ThreadStyle
         auto& mapping = tray ? trayTargetMap : taskbarTargetMap;
         if (GetTickCount64() < next) return;
         next = GetTickCount64() + 160;
-        constexpr int capacity = 128;
-        struct Map { volatile LONG sequence; LONG count; RECT bounds; RECT targets[capacity]; };
+        constexpr auto capacity = material_protocol::TargetCapacity;
         if (!mapping)
-            mapping.attach(CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, sizeof(Map),
-                tray ? L"Local\\DesktopGlass.TrayTargets" DG_MATERIAL_SUFFIX : L"Local\\DesktopGlass.TaskbarTargets" DG_MATERIAL_SUFFIX));
+            mapping.attach(CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0,
+                sizeof(material_protocol::TargetMap), tray ? material_protocol::TrayMapName : material_protocol::TaskbarMapName));
         if (!mapping) return;
         std::array<RECT, capacity> targets{};
         int count = 0;
@@ -709,7 +480,7 @@ struct ThreadStyle
             if (std::none_of(targets.begin(), targets.begin() + count, [&](auto const& entry) { return EqualRect(&entry, &absolute); }))
                 targets[count++] = absolute;
         }
-        const auto data = static_cast<Map*>(MapViewOfFile(mapping.get(), FILE_MAP_WRITE, 0, 0, sizeof(Map)));
+        const auto data = static_cast<material_protocol::TargetMap*>(MapViewOfFile(mapping.get(), FILE_MAP_WRITE, 0, 0, sizeof(material_protocol::TargetMap)));
         if (!data) return;
         InterlockedIncrement(&data->sequence);
         data->count = count;
@@ -717,41 +488,6 @@ struct ThreadStyle
         std::copy_n(targets.data(), count, data->targets);
         InterlockedIncrement(&data->sequence);
         UnmapViewOfFile(data);
-    }
-
-    void ReadGlassFrame()
-    {
-        constexpr size_t capacity = 8 + 16 + 4ull * 2200 * 2200;
-        if (!mappedPixels)
-        {
-            mapping.attach(CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0,
-                static_cast<DWORD>(capacity), frameClass));
-            if (!mapping) return;
-            mappedPixels = MapViewOfFile(mapping.get(), FILE_MAP_READ, 0, 0, capacity);
-            if (!mappedPixels) { mapping.close(); return; }
-        }
-        auto header = static_cast<volatile LONG const*>(mappedPixels);
-        const auto sequence = header[0];
-        if (!sequence || (sequence & 1) || sequence == lastGlassSequence) return;
-        MemoryBarrier();
-        const auto bytes = header[1];
-        if (bytes < 16 || static_cast<size_t>(bytes) > capacity - 8) return;
-        const auto* data = static_cast<unsigned char const*>(mappedPixels) + 8;
-        glass_optics::Backdrop captured;
-        if (!captured.Read(data, static_cast<size_t>(bytes))) return;
-        MemoryBarrier();
-        if (sequence != header[0]) return;
-        backdrop = std::move(captured);
-        lastGlassSequence = sequence;
-    }
-
-    void CloseGlassFrame() noexcept
-    {
-        if (mappedPixels) UnmapViewOfFile(mappedPixels);
-        mappedPixels = nullptr;
-        mapping.close();
-        backdrop.pixels.clear();
-        lastGlassSequence = 0;
     }
 
     void RefreshLabels()
@@ -873,14 +609,14 @@ struct ThreadStyle
                         control.ActualWidth() > 0 &&
                         !FindAncestor(control, [](auto const& parent) { return parent.Visibility() != xaml::Visibility::Visible; });
                     const auto insetTone = open && folderTone != Tone::Auto ? folderTone : preferredTone;
-                    inset.PaintInset(relay, border, bounds, scale, backdrop, lastGlassSequence, insetTone, cursor);
+                    inset.PaintInset(relay, border, bounds, scale, frameReader.Backdrop(), frameReader.Sequence(), insetTone, cursor);
                     if (open) { modalOpen = true; folderBounds = inset.insetBounds; }
                 } catch (...) {}
             }
-            if (modalOpen && folderBounds.right > folderBounds.left && backdrop.Contains(folderBounds) &&
+            if (modalOpen && folderBounds.right > folderBounds.left && frameReader.Backdrop().Contains(folderBounds) &&
                 !ReadControl(relay, L"DesktopGlass.StartMaterial.TextTone"))
             {
-                const auto brightness = backdrop.MeanBrightness(folderBounds);
+                const auto brightness = frameReader.Backdrop().MeanBrightness(folderBounds);
                 const auto now = GetTickCount64();
                 if (folderTone == Tone::Auto) folderTone = brightness < .50f ? Tone::Light : Tone::Dark;
                 else if (folderTone == Tone::Light ? brightness >= .56f : brightness <= .45f)
@@ -970,23 +706,44 @@ struct ThreadStyle
 
     ThreadStyle()
     {
-        timer.Interval(std::chrono::milliseconds(180));
+        // A new host thread is created by the first popup. Bootstrap immediately instead of
+        // waiting 180 ms for the first mode poll, which exposes the native light template.
+        bootstrapUntil = GetTickCount64() + 1000;
+        timer.Interval(std::chrono::milliseconds(16));
         timer.Tick([this](auto const&, auto const&) {
             const auto relay = FindRelay();
             const auto next = GetMode(relay);
             const auto tone = GetTone(relay);
+            if (!pollingInitialized && relay)
+            {
+                pollingInitialized = true;
+                const bool taskbarPopupMaterial = TaskbarHost() &&
+                    ReadControl(relay, L"DesktopGlass.StartMaterial.PopupMaterial") > 0;
+                timer.Interval(std::chrono::milliseconds(InitialPollIntervalMs(next, taskbarPopupMaterial)));
+            }
+            else if (!pollingInitialized && GetTickCount64() >= bootstrapUntil)
+                timer.Interval(std::chrono::milliseconds(180));
             if (mode != next || preferredTone != tone)
             {
                 for (auto& property : properties)
                 {
-                    if (mode == next && property.role != Role::Label) continue;
-                    try { property.Update(next, tone); } catch (...) {}
+                    try {
+                        if (mode == next && property.role != Role::Label)
+                        {
+                            const auto control = property.element.get();
+                            if ((tone != Tone::Auto && preferredTone != Tone::Auto) || !control ||
+                                !property.SearchFieldFill(control)) continue;
+                        }
+                        property.Update(next, tone);
+                    } catch (...) {}
                 }
                 mode = next;
-                if (mode == Mode::System) CloseGlassFrame();
+                if (mode == Mode::System) frameReader.Close();
                 preferredTone = tone;
                 nextSample = 0;
-                timer.Interval(std::chrono::milliseconds(mode == Mode::System ? 180 : 34));
+                const bool taskbarPopupMaterial = TaskbarHost() &&
+                    ReadControl(relay, L"DesktopGlass.StartMaterial.PopupMaterial") > 0;
+                timer.Interval(std::chrono::milliseconds(InitialPollIntervalMs(mode, taskbarPopupMaterial)));
             }
             const auto now = GetTickCount64();
             const auto housekeeping = now >= nextSample;
@@ -1002,7 +759,12 @@ struct ThreadStyle
                 if (mode != Mode::System && TaskbarHost())
                     try { RenewTaskbarControls(taskbarRoot.get()); } catch (...) {}
                 if (mode != Mode::System)
-                    try { if (auto panel = startPanel.get()) popup_glass::FindStartMenus(panel.XamlRoot()); } catch (...) {}
+                    try {
+                        if (auto panel = startPanel.get())
+                            popup_glass::FindMenus(popup_glass::Host::Start, panel.XamlRoot());
+                        else if (auto root = taskbarRoot.get())
+                            popup_glass::FindMenus(popup_glass::Host::Taskbar, root.XamlRoot());
+                    } catch (...) {}
                 if (mode != Mode::System)
                     for (auto& property : properties)
                     {
@@ -1018,13 +780,18 @@ struct ThreadStyle
                 RefreshLabels();
             }
             if (mode != Mode::System && !TaskbarHost())
-                try { ReadGlassFrame(); } catch (...) {}
-            if (mode != Mode::System || housekeeping)
+                try { frameReader.Read(); } catch (...) {}
+            // Some taskbar popups take over the hit-test even though Explorer remains active.
+            // Keep their settings live independently of whether the taskbar itself is exposed.
+            const auto paintPopups = mode != Mode::System ||
+                (TaskbarHost() && ReadControl(relay, L"DesktopGlass.StartMaterial.PopupMaterial") > 0);
+            if (mode != Mode::System || paintPopups || housekeeping)
             {
                 try {
-                    if (!FlyoutHost()) PaintSurfaces(relay);
-                    if (!SearchHost()) popup_glass::Update(mode != Mode::System,
-                        ReadPopupAppearance(relay, false), ReadPopupAppearance(relay, true), TaskbarHost() ? nullptr : &backdrop);
+                    if (!FlyoutHost() && (mode != Mode::System || housekeeping)) PaintSurfaces(relay);
+                    if (!SearchHost()) popup_glass::Update(paintPopups,
+                        ReadPopupAppearance(relay, false), ReadPopupAppearance(relay, true),
+                        TaskbarHost() ? nullptr : &frameReader.Backdrop(), frameReader.Sequence());
                 } catch (...) { for (auto& glint : glints) glint.Hide(); }
             }
             if (mode != Mode::System)
@@ -1039,7 +806,7 @@ struct ThreadStyle
             {
                 for (auto& property : properties)
                 {
-                    try { property.PaintGlass(relay, mode, backdrop); } catch (...) {}
+                    try { property.PaintGlass(relay, mode, frameReader.Backdrop()); } catch (...) {}
                 }
             }
         });
@@ -1049,7 +816,7 @@ struct ThreadStyle
     ~ThreadStyle()
     {
         timer.Stop();
-        CloseGlassFrame();
+        frameReader.Close();
     }
 };
 
@@ -1457,7 +1224,7 @@ extern "C" __declspec(dllexport) HRESULT __stdcall ConnectStartMaterial(DWORD pr
     HRESULT result = HRESULT_FROM_WIN32(ERROR_PROC_NOT_FOUND);
     if (initialize)
     {
-        const bool taskbar = MatchesHost(process.get(), taskbarRelativePath);
+        const bool taskbar = IsTaskbarProcess(process.get());
         for (unsigned index = 1; index <= (taskbar ? 20u : 8u); ++index)
         {
             auto endpoint = L"VisualDiagConnection" + std::to_wstring(index);

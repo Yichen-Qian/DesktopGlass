@@ -35,7 +35,7 @@ void Glint::Detach() noexcept
     rim = nullptr;
 }
 
-void Glint::Paint(xaml::FrameworkElement const& panel, float2 pointer)
+void Glint::Paint(xaml::FrameworkElement const& panel, float2 pointer, bool selected, bool lightSurface)
 {
     auto target = element.get();
     if (!target || !target.IsLoaded() || target.XamlRoot() != panel.XamlRoot() ||
@@ -96,7 +96,7 @@ void Glint::Paint(xaml::FrameworkElement const& panel, float2 pointer)
     const auto dx = std::max({x - cx, cx - (x + width), 0.f});
     const auto dy = std::max({y - cy, cy - (y + height), 0.f});
     const auto proximity = 1.f - std::hypot(dx, dy) / 53.f;
-    if (proximity <= 0 || origin.X + w < 0 || origin.Y + h < 0 ||
+    if ((!selected && proximity <= 0) || origin.X + w < 0 || origin.Y + h < 0 ||
         origin.X > panel.ActualWidth() || origin.Y > panel.ActualHeight())
     {
         if (visual) visual.IsVisible(false);
@@ -131,16 +131,19 @@ void Glint::Paint(xaml::FrameworkElement const& panel, float2 pointer)
         visual = layer;
     }
 
-    const auto reach = 35.f + 45.f * proximity;
+    const auto glow = std::max(proximity, 0.f);
+    const auto reach = 35.f + 45.f * glow;
     const auto corner = std::min(radius, std::min(width, height) / 2);
     outline.Offset({x, y});
     outline.Size({width, height});
     outline.CornerRadius({corner, corner});
     reflection.EllipseCenter({cx, cy});
     reflection.EllipseRadius({reach, reach});
-    rim.Color({static_cast<uint8_t>(dx == 0 && dy == 0 ? 123 : 0), 202, 224, 248});
+    const auto rimAlpha = static_cast<uint8_t>(dx == 0 && dy == 0 ? 123 : selected ? 100 : 0);
+    rim.Color(lightSurface ? winrt::Windows::UI::Color{rimAlpha, 53, 86, 129} :
+        winrt::Windows::UI::Color{rimAlpha, 202, 224, 248});
     visual.Size({w, h});
-    visual.Opacity(proximity * std::sqrt(proximity));
+    visual.Opacity(std::max(glow * std::sqrt(glow), selected ? .72f : 0.f));
     visual.IsVisible(true);
 }
 

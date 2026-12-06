@@ -1,12 +1,15 @@
 #pragma once
 
 #include <windows.h>
+#undef GetCurrentTime
 #include "MaterialProtocol.h"
 #include <vector>
 #include <winrt/Windows.UI.Xaml.Media.Imaging.h>
 #include <winrt/Windows.Storage.Streams.h>
 
 namespace glass_optics {
+
+inline constexpr unsigned int ClearHitFill = 0x03000000;
 
 enum class Finish { Lens, Highlight, Tracking };
 
@@ -29,7 +32,7 @@ struct Backdrop
     bool Contains(RECT panel) const noexcept;
     unsigned char const* Pixel(int x, int y) const noexcept;
     float MeanBrightness(RECT panel) const noexcept;
-    float SurroundingBrightness(RECT panel) const noexcept;
+    float SurroundingBrightness(RECT panel, int distance) const noexcept;
 
 };
 
@@ -38,11 +41,12 @@ class Frame
 {
 public:
     bool Render(RECT bounds, float scale, float radius, POINT pointer, Finish finish, Settings settings,
-        Backdrop const& sample);
+        Backdrop const& sample, bool protectOpening = false);
     winrt::Windows::UI::Xaml::Media::Imaging::WriteableBitmap const& Bitmap() const noexcept { return bitmap; }
 
 private:
     winrt::Windows::UI::Xaml::Media::Imaging::WriteableBitmap bitmap{nullptr};
+    ULONGLONG openedAt = 0;
 };
 
 }
