@@ -4,7 +4,12 @@ DesktopGlass 是 Windows 11 x64 的托盘应用，为支持的系统菜单和面
 
 ## 下载与运行
 
-从 [DesktopGlass 2.0 发布页](https://github.com/Yichen-Qian/DesktopGlass/releases/tag/v2.0.0) 下载 `DesktopGlass.exe`，放到当前账户可写的文件夹后双击运行。发行包内嵌 .NET 桌面运行时和原生组件，不需另装运行时；首次运行会在程序旁生成 `Material` 文件夹。
+从 [DesktopGlass 2.0 发布页](https://github.com/Yichen-Qian/DesktopGlass/releases/tag/v2.0.0) 任选一种：
+
+- **Windows 安装包（MSI）**：安装到当前账户的 `%LOCALAPPDATA%\Programs\DesktopGlass`，可从开始菜单启动或从系统设置卸载。升级前请先退出正在运行的 DesktopGlass。
+- **免安装版（ZIP）**：解压到可写文件夹，双击 `DesktopGlass.exe`。
+
+两种包都内嵌 .NET 桌面运行时及原生组件。首次运行会在程序旁写出 `Material` 文件夹。卸载或删除程序不清空个人设置。
 
 已在 Windows 11 x64（22631）上验证。其他 Windows 构建、ARM64、第三方外观工具与安全策略的兼容性尚未全面验证；不承诺覆盖所有系统菜单和小组件。
 
@@ -19,6 +24,13 @@ pwsh -File .\Native\Build-DesktopGlass.ps1 -OutputDirectory .\artifacts\release 
 ```
 
 `-Verify` 同时编译并运行原生材质测试。`Native` 包含运行时代码、应用图标、清单和构建脚本。输出目录必须是新的或空的。
+
+使用 [WiX 4.0.6](https://www.nuget.org/packages/wix/4.0.6) 打包 MSI 和 ZIP：
+
+```powershell
+dotnet tool install wix --version 4.0.6 --tool-path .\artifacts\package-tools
+pwsh -File .\Packaging\Package-DesktopGlass.ps1 -DesktopGlassExe .\artifacts\release\DesktopGlass.exe -OutputDirectory .\artifacts\packages -Wix .\artifacts\package-tools\wix.exe
+```
 
 ## 代码入口
 
