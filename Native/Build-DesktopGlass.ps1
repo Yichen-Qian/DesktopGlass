@@ -43,6 +43,10 @@ if ($wireName -notmatch '^[A-Za-z0-9.]+$' -or $frameHeader -ne 16 -or $mapHeader
 }
 $build = Join-Path $stage.FullName 'native'
 [void][IO.Directory]::CreateDirectory($build)
+# Compile native files by relative name so C++/WinRT source-location strings
+# cannot include the builder's profile or checkout path.
+Copy-Item -LiteralPath $source -Destination (Join-Path $build 'MaterialSource') -Recurse
+Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'TaskbarGpu') -Destination (Join-Path $build 'TaskbarGpu') -Recurse
 @"
 #define DG_PROTOCOL_REVISION $protocolRevision
 #define DG_COMPONENT_REVISION $componentRevision
@@ -58,24 +62,24 @@ $build = Join-Path $stage.FullName 'native'
 "@ | Set-Content -LiteralPath (Join-Path $build 'MaterialWire.generated.h') -Encoding ascii
 $component = Join-Path $build "DesktopGlass.StartMaterial.v$componentRevision.dll"
 $compileArgs = @('/nologo','/std:c++20','/utf-8','/EHsc','/O2','/MT','/LD','/DNOMINMAX',
-    "/I$build",
-    (Join-Path $source 'ShellHost.cpp'),(Join-Path $source 'GlassFrameReader.cpp'),(Join-Path $source 'StartXamlTree.cpp'),
-    (Join-Path $source 'StartMaterial.cpp'),(Join-Path $source 'GlassOptics.cpp'),(Join-Path $source 'StartGlint.cpp'),
-    (Join-Path $source 'SearchGlass.cpp'),(Join-Path $source 'BackdropBlur.cpp'),(Join-Path $source 'PopupGlass.cpp'),
+    '/I.',
+    'MaterialSource\ShellHost.cpp','MaterialSource\GlassFrameReader.cpp','MaterialSource\StartXamlTree.cpp',
+    'MaterialSource\StartMaterial.cpp','MaterialSource\GlassOptics.cpp','MaterialSource\StartGlint.cpp',
+    'MaterialSource\SearchGlass.cpp','MaterialSource\BackdropBlur.cpp','MaterialSource\PopupGlass.cpp',
     'windowsapp.lib','user32.lib','gdi32.lib','dwmapi.lib','/link',
-    "/DEF:$source\StartMaterial.def","/OUT:$component",'/Brepro')
+    '/DEF:MaterialSource\StartMaterial.def',"/OUT:$component",'/Brepro')
 $gpu = Join-Path $build "DesktopGlass.GpuTaskbar.dll"
 Push-Location -LiteralPath $build
 try {
     & cl.exe @compileArgs
     if ($LASTEXITCODE -ne 0) { throw "Start material build failed ($LASTEXITCODE)." }
-    $gpuSource = Join-Path $PSScriptRoot 'TaskbarGpu'
+    $gpuSource = Join-Path $build 'TaskbarGpu'
     $shader = Get-Content -LiteralPath (Join-Path $gpuSource 'Refraction.hlsl') -Raw
     if (!$shader -or $shader.Contains(')DG_SHADER"')) { throw 'Invalid GPU shader source.' }
     $header = 'inline constexpr char ShaderText[] = R"DG_SHADER(' + $shader + ')DG_SHADER";'
     Set-Content -LiteralPath (Join-Path $build 'ShaderText.generated.h') -Value $header -Encoding utf8
     $gpuArgs = @('/nologo','/std:c++20','/utf-8','/EHsc','/O2','/MT','/LD',
-        "/I$build",(Join-Path $gpuSource 'TaskbarGpu.cpp'),
+        '/I.','TaskbarGpu\TaskbarGpu.cpp',
         'd3d11.lib','d3dcompiler.lib','dxgi.lib','dxcore.lib','/link',"/OUT:$gpu",'/Brepro')
     & cl.exe @gpuArgs
     if ($LASTEXITCODE -ne 0 -or !(Test-Path -LiteralPath $gpu -PathType Leaf)) {
