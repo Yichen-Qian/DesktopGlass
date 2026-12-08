@@ -996,7 +996,7 @@ struct Site : winrt::implements<Site, IObjectWithSite, IVisualTreeServiceCallbac
             const std::wstring_view type(data.Type ? data.Type : L"");
             const auto popupHost = TaskbarHost() ? popup_glass::Host::Taskbar : FlyoutHost() ?
                 popup_glass::Host::SystemPanels : popup_glass::Host::Start;
-            if ((TaskbarHost() || FlyoutHost()) && popup_glass::Relevant(popupHost, name, type))
+            if ((TaskbarHost() || FlyoutHost() || !SearchHost()) && popup_glass::Relevant(popupHost, name, type))
             {
                 foundation::IInspectable instance;
                 winrt::check_hresult(diagnostics->GetIInspectableFromHandle(data.Handle,
@@ -1004,7 +1004,7 @@ struct Site : winrt::implements<Site, IObjectWithSite, IVisualTreeServiceCallbac
                 if (auto control = instance.try_as<xaml::FrameworkElement>(); control && control.Dispatcher().HasThreadAccess())
                 {
                     if (!styles) styles = std::make_unique<ThreadStyle>();
-                    popup_glass::Observe(popupHost, control);
+                    popup_glass::Observe(popupHost, control, popupHost == popup_glass::Host::Start);
                 }
             }
             if (TaskbarHost()) { BindTaskbar(data); return S_OK; }

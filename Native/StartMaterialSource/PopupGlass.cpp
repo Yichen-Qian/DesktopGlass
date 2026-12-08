@@ -68,6 +68,39 @@ bool EmptyTaskbarMenu(xaml::FrameworkElement const& item)
     return false;
 }
 
+enum class PowerCommand { Other, Shutdown, Restart };
+
+PowerCommand IsPowerCommand(panes::MenuFlyoutItem const& item)
+{
+    if (!item) return PowerCommand::Other;
+    const auto label = item.Text();
+    if (label == L"Shut down" || label == L"关机" || label == L"關機") return PowerCommand::Shutdown;
+    if (label == L"Restart" || label == L"重启" || label == L"重新启动" || label == L"重新啟動")
+        return PowerCommand::Restart;
+    return PowerCommand::Other;
+}
+
+bool StartPowerMenu(xaml::FrameworkElement const& item)
+{
+    const auto presenter = item.try_as<panes::MenuFlyoutPresenter>();
+    if (!presenter) return false;
+    const auto entries = presenter.Items();
+    if (entries.Size() < 2 || entries.Size() > 12) return false;
+    bool shutdown = false, restart = false;
+    for (auto const& entry : entries)
+    {
+        const auto command = IsPowerCommand(entry.try_as<panes::MenuFlyoutItem>());
+        shutdown |= command == PowerCommand::Shutdown;
+        restart |= command == PowerCommand::Restart;
+    }
+    return shutdown && restart;
+}
+
+bool IsJumpList(xaml::FrameworkElement const& item)
+{
+    return item.Name() == L"JumpListRestyledAcrylic";
+}
+
 bool NativeMenu(xaml::DependencyObject const& node, unsigned depth = 0)
 {
     if (depth > 12) return false;
@@ -733,6 +766,19 @@ struct QuickTileIdleFill
 
 #include "QuickSettingsDecoration.inl"
 
+bool MeasurePopupRim(glass_optics::Backdrop& backdrop, RECT const& bounds, float scale)
+{
+    auto area = bounds;
+    const auto padding = static_cast<LONG>(std::ceil(26.f * scale));
+    InflateRect(&area, padding, padding);
+    MONITORINFO monitor{sizeof(MONITORINFO)};
+    if (GetMonitorInfoW(MonitorFromRect(&bounds, MONITOR_DEFAULTTONEAREST), &monitor))
+        IntersectRect(&area, &area, &monitor.rcMonitor);
+    return backdrop.CaptureSmallRegion(area) && backdrop.Contains(bounds);
+}
+
+void QueueJumpForeground(xaml::FrameworkElement const& item, ULONGLONG now) noexcept;
+
 struct Style
 {
     Part part;
@@ -744,7 +790,7 @@ struct Style
     std::vector<ChromeOverride> chrome;
     std::unique_ptr<SelectionEffects> selection;
     std::unique_ptr<QuickTileIdleFill> quickTileIdleFill;
-    bool taskbarMenu = false, windowedMenu = false;
+    bool taskbarMenu = false, windowedMenu = false, startPowerMenu = false;
     RECT openingBounds{};
     ULONGLONG firstSampleAfter = 0;
     ULONGLONG nextChromePass = 0;
@@ -774,12 +820,13 @@ struct Style
         RECT bounds{};
         float scale = 1.f;
         windowedMenu = taskbarMenu && WindowedMenuBounds(item, bounds, scale);
-        return windowedMenu || NativeMenu(item);
+        return startPowerMenu || windowedMenu || NativeMenu(item);
     }
 
-    // Part::Plate comes only from Locate's existing exact list. Reuse it
-    // rather than maintaining a second list of eligible system backplates.
-    bool KeepsClearWhileHidden() const noexcept { return part == Part::Plate; }
+    bool KeepsClearWhileHidden() const noexcept
+    {
+        return part == Part::Plate || startPowerMenu;
+    }
 
     void SetOpeningBrush(xaml::FrameworkElement const& item)
     {
@@ -788,24 +835,25 @@ struct Style
             static_cast<uint8_t>(fill >> 16), static_cast<uint8_t>(fill >> 8), static_cast<uint8_t>(fill)}));
     }
 
-    void BeginClearOpening(ULONGLONG now)
+    void BeginClearOpening(xaml::FrameworkElement const& item, ULONGLONG now)
     {
         standbyClear = false;
         openingClear = true;
         sequenceAtOpening = lastBackdropSequence;
         revealDeadline = now + 240;
         openingBindDeadline = revealDeadline;
+        if (IsJumpList(item)) QueueJumpForeground(item, now);
     }
 
     void CoverOpening(xaml::FrameworkElement const& item, ULONGLONG now)
     {
         if (revealDeadline || latest) return;
-        // Only the dedicated empty-taskbar command may establish identity
-        // before its window is visible. Other menus keep the original gate.
+        // The power and empty-taskbar menu models can identify their presenters
+        // before visibility, without modifying other Start flyouts.
         if (part != Part::Plate && part != Part::DetailPlate && (part != Part::Menu ||
             (!(taskbarMenu && EmptyTaskbarMenu(item)) && !RecognizeMenu(item)))) return;
         SetOpeningBrush(item);
-        BeginClearOpening(now);
+        BeginClearOpening(item, now);
     }
 
     void PrepareOpening(ULONGLONG now)
@@ -874,6 +922,32 @@ struct Style
             suppress(xaml::UIElement::ShadowProperty(), nullptr);
         }
         for (auto& paint : chrome) try { paint.Set(item); } catch (...) {}
+    }
+
+    bool PrimeJumpForeground(xaml::FrameworkElement const& plate, Appearance const& appearance, ULONGLONG now)
+    {
+        if (!openingClear) return true;
+        const auto root = TextRoot(plate, true);
+        if (!root || root.Name() != L"JumpListGrid" || !plate.IsLoaded()) return false;
+        const auto dark = plate.ActualTheme() == xaml::ElementTheme::Dark;
+        RECT bounds{};
+        float scale = 1.f;
+        std::optional<float> brightness;
+        if (appearance.textTone == 0)
+        {
+            if (ScreenBounds(plate, bounds, scale, false) != Placement::Visible) return false;
+            if ((!backdrop.Contains(bounds) && !MeasurePopupRim(backdrop, bounds, scale))) return false;
+            const auto rgb = appearance.tint ? appearance.tint & 0xffffffu : (dark ? 0x152536u : 0xc0cdddu);
+            const auto base = (.2126f * ((rgb >> 16) & 255) + .7152f * ((rgb >> 8) & 255) + .0722f * (rgb & 255)) / 255.f;
+            const auto alpha = std::max(3l, std::lround(appearance.bodyOpacity * 2.55f)) / 255.f;
+            brightness = std::lerp(backdrop.SurroundingBrightness(bounds,
+                static_cast<int>(std::lround(18.f * scale))), base, alpha);
+        }
+        const auto tone = textTone.Update(appearance.textTone, brightness, now, !EqualRect(&toneBounds, &bounds));
+        toneBounds = bounds;
+        if (!tone) return false;
+        nextTextPass = 0;
+        return PaintText(plate, root, now, *tone, brightness.value_or(dark ? .2f : .8f), true);
     }
 
     bool PaintText(xaml::FrameworkElement const& background, xaml::FrameworkElement const& root, ULONGLONG now,
@@ -1012,6 +1086,7 @@ struct Style
         const auto now = GetTickCount64();
         const bool nativeQuickSettings = part == Part::DetailPlate ||
             (part == Part::Plate && item.Name() == L"ControlCenterRegion");
+        const bool jumpList = IsJumpList(item);
         const bool earlyPanelBody = enabled && KeepsClearWhileHidden();
         const auto root = enabled && item.IsLoaded() ? item.XamlRoot() : xaml::XamlRoot{nullptr};
         const bool loaded = static_cast<bool>(root);
@@ -1028,6 +1103,7 @@ struct Style
                 SetOpeningBrush(item);
                 standbyClear = true;
             }
+            if ((startPowerMenu || jumpList) && item.GetValue(property) != latest) SetOpeningBrush(item);
             if (nativeQuickSettings) UpdateQuickTiles(item, true);
             return;
         }
@@ -1037,10 +1113,17 @@ struct Style
             Reset(item);
             return;
         }
-        if (standbyClear) BeginClearOpening(now);
+        if (standbyClear) BeginClearOpening(item, now);
         if (part == Part::Menu && !latest && !(taskbarMenu && EmptyTaskbarMenu(item)) &&
             !RecognizeMenu(item)) return;
         CoverOpening(item, now);
+        if ((startPowerMenu || jumpList) && openingClear && item.GetValue(property) != latest)
+        {
+            // The native template may assign its acrylic after the presenter
+            // was observed. Reclaim only the recognized power or Jump List plate.
+            SetOpeningBrush(item);
+            openingClear = true;
+        }
         if (nativeQuickSettings) UpdateQuickTiles(item);
         if (part == Part::Menu && taskbarMenu && openingClear && !windowedMenu && EmptyTaskbarMenu(item))
             RecognizeMenu(item); // Preserve the normal windowed bounds once layout is ready.
@@ -1110,22 +1193,19 @@ struct Style
         }
         const bool rimCanSample = !opening || now >= firstSampleAfter;
         const bool hasScreen = screen && screen->Contains(bounds);
-        const bool freshScreen = hasScreen && lastBackdropSequence != sequenceAtOpening;
+        // A cached relay frame may belong to a previous popup at the same
+        // coordinates. The opening ink must sample this opening's surroundings.
         const bool preparingBody = !latest || openingClear;
-        const bool waitsForScreen = shell_host::FlyoutHost() && preparingBody && appearance.textTone == 0 &&
+        const bool freshScreen = hasScreen && lastBackdropSequence != sequenceAtOpening &&
+            !(jumpList && preparingBody);
+        const bool waitsForScreen = !jumpList && shell_host::FlyoutHost() && preparingBody && appearance.textTone == 0 &&
             revealDeadline && now < revealDeadline && !freshScreen;
         if (waitsForScreen) return;
         const bool openingInk = preparingBody && appearance.textTone == 0;
         if ((rimCanSample && ((!hasScreen || opening || appearance.textTone == 0) && now >= nextCapture)) ||
             ((rimCanSample || openingInk) && !backdrop.Contains(bounds)))
         {
-            auto area = bounds;
-            const auto padding = static_cast<LONG>(std::ceil(26.f * scale));
-            InflateRect(&area, padding, padding);
-            MONITORINFO monitor{sizeof(MONITORINFO)};
-            if (GetMonitorInfoW(MonitorFromRect(&bounds, MONITOR_DEFAULTTONEAREST), &monitor))
-                IntersectRect(&area, &area, &monitor.rcMonitor);
-            backdrop.CaptureSmallRegion(area);
+            MeasurePopupRim(backdrop, bounds, scale);
             if (rimCanSample) nextCapture = now + (opening ? 55 : 180);
         }
         const auto useLocal = backdrop.Contains(bounds) && (opening || !hasScreen);
@@ -1144,7 +1224,6 @@ struct Style
         {
             POINT mouse{};
             GetCursorPos(&mouse);
-            const bool jumpList = item.Name() == L"JumpListRestyledAcrylic";
             const auto root = TextRoot(item, jumpList);
             if (!nativeQuickSettings)
             {
@@ -1154,7 +1233,8 @@ struct Style
                     selection->Paint(root, item, bounds, scale, mouse, now, !*tone, jumpList, false);
                 }
                 // Other panels still coordinate their foreground with the glass.
-                if (!PaintText(item, root, now, *tone, brightness.value_or(dark ? .2f : .8f), jumpList) && preparingBody) return;
+                const auto inkReady = PaintText(item, root, now, *tone, brightness.value_or(dark ? .2f : .8f), jumpList);
+                if (!inkReady && preparingBody) return;
             }
 
             if (!opening || now >= firstSampleAfter + 65)
@@ -1194,6 +1274,45 @@ struct Style
 };
 
 thread_local std::vector<Style> styles;
+thread_local std::optional<winrt::event_token> jumpForegroundRender;
+thread_local winrt::weak_ref<xaml::FrameworkElement> jumpForegroundPlate;
+thread_local ULONGLONG jumpForegroundDeadline = 0;
+
+void StopJumpForeground() noexcept
+{
+    if (auto token = std::exchange(jumpForegroundRender, {}))
+        try { media::CompositionTarget::Rendering(*token); } catch (...) {}
+    jumpForegroundPlate = {};
+    jumpForegroundDeadline = 0;
+}
+
+void QueueJumpForeground(xaml::FrameworkElement const& item, ULONGLONG now) noexcept
+{
+    try
+    {
+        jumpForegroundPlate = winrt::make_weak(item);
+        jumpForegroundDeadline = now + 100;
+        if (jumpForegroundRender) return;
+        jumpForegroundRender = media::CompositionTarget::Rendering([](auto const&, auto const&) noexcept
+        {
+            try
+            {
+                const auto now = GetTickCount64();
+                const auto plate = jumpForegroundPlate.get();
+                const auto relay = shell_host::FindRelay();
+                if (!plate || now >= jumpForegroundDeadline || !relay || shell_host::GetMode(relay) == shell_host::Mode::System)
+                {
+                    StopJumpForeground();
+                    return;
+                }
+                const auto style = std::find_if(styles.begin(), styles.end(),
+                    [&](auto const& entry) { return entry.element.get() == plate; });
+                if (style == styles.end() || style->PrimeJumpForeground(plate, shell_host::ReadPopupAppearance(relay, true), now))
+                    StopJumpForeground();
+            } catch (...) { StopJumpForeground(); }
+        });
+    } catch (...) { StopJumpForeground(); }
+}
 
 struct QuickTileTransitionPass
 {
@@ -2101,13 +2220,15 @@ void PrimeStyle(Style& style, xaml::FrameworkElement const& item)
         style.CoverOpening(item, GetTickCount64());
 }
 
-void AddStyle(xaml::FrameworkElement const& item, Part part, bool usePopupAppearance, bool taskbarMenu = false)
+void AddStyle(xaml::FrameworkElement const& item, Part part, bool usePopupAppearance,
+    bool taskbarMenu = false, bool startPowerMenu = false)
 {
     const auto existing = std::find_if(styles.begin(), styles.end(),
         [&](auto const& entry) { return entry.element.get() == item; });
     if (existing != styles.end())
     {
-        if (taskbarMenu && !existing->latest && EmptyTaskbarMenu(item)) PrimeStyle(*existing, item);
+        existing->startPowerMenu |= startPowerMenu;
+        if (!existing->latest && (startPowerMenu || (taskbarMenu && EmptyTaskbarMenu(item)))) PrimeStyle(*existing, item);
         return;
     }
     xaml::DependencyProperty background{nullptr};
@@ -2118,6 +2239,7 @@ void AddStyle(xaml::FrameworkElement const& item, Part part, bool usePopupAppear
     {
         styles.push_back({part, usePopupAppearance, winrt::make_weak(item), background});
         styles.back().taskbarMenu = taskbarMenu;
+        styles.back().startPowerMenu = startPowerMenu;
         PrimeStyle(styles.back(), item);
     }
 }
@@ -2128,12 +2250,12 @@ bool Relevant(Host host, std::wstring_view name, std::wstring_view type)
 {
     return (host == Host::SystemPanels && IsQuickTileReadyCandidate(name, type)) ||
         Locate(host, name, type) != Part::None ||
-        (host == Host::Taskbar && type.ends_with(L".MenuFlyoutItem")) ||
+        ((host == Host::Taskbar || host == Host::Start) && type.ends_with(L".MenuFlyoutItem")) ||
         (host == Host::SystemPanels && (name == L"L2Frame" || name == quickDetailTemplateBodyName ||
             name == radioHeaderName || type == wifiListType));
 }
 
-void Observe(Host host, xaml::FrameworkElement const& item)
+void Observe(Host host, xaml::FrameworkElement const& item, bool early)
 {
     const auto name = item.Name();
     const auto kind = winrt::get_class_name(item);
@@ -2161,6 +2283,27 @@ void Observe(Host host, xaml::FrameworkElement const& item)
             std::none_of(quickDetailFrames.begin(), quickDetailFrames.end(),
                 [&](auto const& existing) { return existing.get() == frame; }))
             quickDetailFrames.push_back(winrt::make_weak(frame));
+        return;
+    }
+    if (host == Host::Start && IsPowerCommand(item.try_as<panes::MenuFlyoutItem>()) != PowerCommand::Other)
+    {
+        if (auto owner = panes::ItemsControl::ItemsControlFromItemContainer(item).try_as<panes::MenuFlyoutPresenter>())
+        {
+            if (StartPowerMenu(owner)) AddStyle(owner, Part::Menu, true, false, true);
+            return;
+        }
+        auto parent = media::VisualTreeHelper::GetParent(item);
+        for (unsigned depth = 0; parent && depth < 10; ++depth, parent = media::VisualTreeHelper::GetParent(parent))
+            if (auto presenter = parent.try_as<panes::MenuFlyoutPresenter>())
+            {
+                if (StartPowerMenu(presenter)) AddStyle(presenter, Part::Menu, true, false, true);
+                break;
+            }
+        return;
+    }
+    if (host == Host::Start && StartPowerMenu(item))
+    {
+        AddStyle(item, Part::Menu, true, false, true);
         return;
     }
     if (host == Host::Taskbar && std::wstring_view(kind).ends_with(L".MenuFlyoutItem"))
@@ -2194,6 +2337,7 @@ void Observe(Host host, xaml::FrameworkElement const& item)
         auto parent = media::VisualTreeHelper::GetParent(item).try_as<xaml::FrameworkElement>();
         if (!parent || parent.Name() != L"L1Grid") return;
     }
+    if (host == Host::Start && early) return;
     AddStyle(item, part, host != Host::SystemPanels || name == L"JumpListRestyledAcrylic",
         host == Host::Taskbar && part == Part::Menu);
 }
@@ -2221,6 +2365,8 @@ void Update(bool enabled, Appearance const& panel, Appearance const& popup, glas
     long backdropSequence)
 {
     lastBackdropSequence = backdropSequence;
+    if (!enabled) StopJumpForeground();
+    else if (jumpForegroundRender && GetTickCount64() >= jumpForegroundDeadline) StopJumpForeground();
     std::erase_if(styles, [](auto const& entry) { return !entry.element.get(); });
     const bool flyout = shell_host::FlyoutHost();
     if (flyout && !enabled) quickDetailPresentation.Reset();

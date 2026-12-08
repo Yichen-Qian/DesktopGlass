@@ -14,7 +14,7 @@ struct Appearance
     unsigned int tint;
 };
 bool Relevant(Host host, std::wstring_view name, std::wstring_view type);
-void Observe(Host host, winrt::Windows::UI::Xaml::FrameworkElement const& element);
+void Observe(Host host, winrt::Windows::UI::Xaml::FrameworkElement const& element, bool early = false);
 void FindMenus(Host host, winrt::Windows::UI::Xaml::XamlRoot const& root);
 void Update(bool enabled, Appearance const& panel, Appearance const& popup, glass_optics::Backdrop const* screen,
     long backdropSequence);
