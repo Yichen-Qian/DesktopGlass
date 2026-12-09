@@ -15,12 +15,6 @@ DesktopGlass 为 Windows 11 的任务栏、菜单与系统面板换上实时玻�
 
 目前 GitHub 最新发布为 **2.0.3**。已在 Windows 11 x64（22631）验证；其他系统版本、第三方美化工具和系统更新可能影响部分窗口，不承诺覆盖所有系统弹层或小组件。
 
-### 效果展示
-
-![开始菜单和应用文件夹的实时玻璃；桌面文字、头像和图标已打码](docs/screenshots/desktop-glass.png)
-
-![桌面外观设置：玻璃材质、边缘透明度、折射、颜色与模糊](docs/screenshots/desktop-settings.png)
-
 ## 构建与运行
 
 从 [Releases](https://github.com/Yichen-Qian/DesktopGlass/releases) 下载 MSI 或免安装 ZIP。ZIP 解压到可写目录，保留应用与其随附 DLL，双击 `DesktopGlass.exe`。首次运行会生成 `Material` 目录，发行包不需要另装 .NET。
