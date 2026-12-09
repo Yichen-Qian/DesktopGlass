@@ -22,4 +22,5 @@ int ReadControl(HWND relay, wchar_t const* name);
 popup_glass::Appearance ReadPopupAppearance(HWND relay, bool popup);
 Mode GetMode(HWND relay);
 Tone GetTone(HWND relay);
+Tone GetTaskbarTone();
 }

@@ -167,7 +167,9 @@ internal sealed class StartMaterialSession : NativeWindow, IDisposable
 
     private void PublishMode()
     {
-        var useAcrylic = appearance.Material is Material.Frost or Material.Contrast;
+        // Until Search has content bounds, prime the native outer plate with
+        // the same clear brush used for Start instead of an acrylic fallback.
+        var useAcrylic = !search && (appearance.Material is Material.Frost or Material.Contrast);
         var mode = taskbar && panelBounds is null ? 0 : useAcrylic ? 2 : 1;
         Set("TextTone", (int)appearance.TextTone);
         if (!search) PublishPopupAppearance("Panel", appearance);

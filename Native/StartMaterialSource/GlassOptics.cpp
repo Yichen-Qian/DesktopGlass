@@ -87,7 +87,9 @@ bool Backdrop::CaptureSmallRegion(RECT region)
 {
     const auto width = region.right - region.left, height = region.bottom - region.top;
     if (width < 32 || width > 900 || height < 32 || height > 1200) return false;
-    std::vector<unsigned char> captured(4ull * width * height);
+    const auto bytes = 4ull * width * height;
+    // Reserve before acquiring GDI handles; publish only after a successful copy.
+    pixels.reserve(bytes);
     const auto source = GetDC(nullptr);
     if (!source) return false;
     const auto destination = CreateCompatibleDC(source);
@@ -97,18 +99,21 @@ bool Backdrop::CaptureSmallRegion(RECT region)
     format.bmiHeader.biHeight = -height;
     format.bmiHeader.biPlanes = 1;
     format.bmiHeader.biBitCount = 32;
-    void* pixels = nullptr;
-    const auto bitmap = destination ? CreateDIBSection(source, &format, DIB_RGB_COLORS, &pixels, nullptr, 0) : nullptr;
+    void* captured = nullptr;
+    const auto bitmap = destination ? CreateDIBSection(source, &format, DIB_RGB_COLORS, &captured, nullptr, 0) : nullptr;
     const auto original = bitmap ? SelectObject(destination, bitmap) : nullptr;
-    const auto success = pixels && original && BitBlt(destination, 0, 0, width, height, source, region.left, region.top, SRCCOPY);
-    if (success) std::memcpy(captured.data(), pixels, captured.size());
+    const auto success = captured && original && BitBlt(destination, 0, 0, width, height, source, region.left, region.top, SRCCOPY);
+    if (success)
+    {
+        pixels.resize(bytes);
+        std::memcpy(pixels.data(), captured, bytes);
+    }
     if (original) SelectObject(destination, original);
     if (bitmap) DeleteObject(bitmap);
     if (destination) DeleteDC(destination);
     ReleaseDC(nullptr, source);
     if (!success) return false;
     bounds = region;
-    this->pixels = std::move(captured);
     return true;
 }
 

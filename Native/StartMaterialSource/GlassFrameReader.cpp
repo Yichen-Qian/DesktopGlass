@@ -1,4 +1,5 @@
 #include "GlassFrameReader.h"
+#include <utility>
 
 void GlassFrameReader::Read()
 {
@@ -18,11 +19,20 @@ void GlassFrameReader::Read()
     const auto bytes = header[1];
     if (bytes < material_protocol::FrameHeaderBytes || static_cast<size_t>(bytes) > material_protocol::MaxFrameBytes) return;
     const auto* data = static_cast<unsigned char const*>(mappedPixels) + material_protocol::MapHeaderBytes;
-    glass_optics::Backdrop captured;
+    // Keep a bounded reusable slot for normal panels, not a second large frame.
+    constexpr size_t reusableBytes = 4 * 1024 * 1024;
+    const bool reuse = static_cast<size_t>(bytes) <= reusableBytes;
+    glass_optics::Backdrop largeFrame;
+    auto& captured = reuse ? staging : largeFrame;
     if (!captured.Read(data, static_cast<size_t>(bytes))) return;
     MemoryBarrier();
     if (sequence != header[0]) return;
-    backdrop = std::move(captured);
+    if (reuse)
+    {
+        std::swap(backdrop, staging);
+        if (staging.pixels.capacity() > reusableBytes) staging = {};
+    }
+    else backdrop = std::move(largeFrame);
     lastGlassSequence = sequence;
 }
 
@@ -31,6 +41,7 @@ void GlassFrameReader::Close() noexcept
     if (mappedPixels) UnmapViewOfFile(mappedPixels);
     mappedPixels = nullptr;
     mapping.close();
-    backdrop.pixels.clear();
+    backdrop = {};
+    staging = {};
     lastGlassSequence = 0;
 }

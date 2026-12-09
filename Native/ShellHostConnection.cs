@@ -9,6 +9,7 @@ internal sealed class ShellHostConnection(ShellArea area, string packageFamily, 
     private const string VersionedComponentPrefix = "DesktopGlass.StartMaterial.v";
     private bool taskbar => area == ShellArea.Taskbar;
     private uint attemptedPid;
+    private bool attemptedVisibleOpeningHost;
     private long nextConnectionAttempt;
 
     public ShellWindow? ReadPanel(uint connectedPid = 0) => area switch
@@ -22,10 +23,13 @@ internal sealed class ShellHostConnection(ShellArea area, string packageFamily, 
     public async Task<Process?> ConnectVisiblePanel()
     {
         var panel = ReadPanel();
-        var pid = panel is not null ? ShellReader.OwnerProcessId(panel.Handle) :
-            area == ShellArea.Flyouts ? FindRunningFlyoutHost() : 0;
+        var visiblePid = panel is not null ? ShellReader.OwnerProcessId(panel.Handle) : 0;
+        var pid = ResolveHostPid(area, visiblePid, FindRunningPanelHost);
         var now = Environment.TickCount64;
-        if (pid == 0 || (pid == attemptedPid && now < nextConnectionAttempt)) return null;
+        var visibleOpeningHost = (area is ShellArea.Start or ShellArea.Search) && visiblePid != 0;
+        if (!ShouldAttempt(pid, attemptedPid, now, nextConnectionAttempt, visibleOpeningHost, attemptedVisibleOpeningHost))
+            return null;
+        attemptedVisibleOpeningHost = visibleOpeningHost;
         attemptedPid = pid;
         nextConnectionAttempt = now + 5000;
         Process? start = null;
@@ -76,7 +80,14 @@ internal sealed class ShellHostConnection(ShellArea area, string packageFamily, 
         finally { start?.Dispose(); }
     }
 
-    private uint FindRunningFlyoutHost()
+    internal static uint ResolveHostPid(ShellArea area, uint visiblePid, Func<uint> findRunningHost) =>
+        visiblePid != 0 ? visiblePid : area is ShellArea.Start or ShellArea.Search or ShellArea.Flyouts ? findRunningHost() : 0;
+
+    internal static bool ShouldAttempt(uint pid, uint previousPid, long now, long retryAt,
+        bool visibleOpeningHost, bool previousVisibleOpeningHost) =>
+        pid != 0 && (pid != previousPid || now >= retryAt || (visibleOpeningHost && !previousVisibleOpeningHost));
+
+    private uint FindRunningPanelHost()
     {
         using var current = Process.GetCurrentProcess();
         var expected = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "SystemApps",

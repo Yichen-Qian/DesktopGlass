@@ -1,8 +1,8 @@
 // Own only foreground brush leases. Discovery comes from the read-only tree module.
 class QuickSettingsInk
 {
-    static constexpr winrt::Windows::UI::Color light{255,250,251,253}, dark{255,18,24,34};
-    std::vector<TextColor> labels;
+    static constexpr auto light = ForegroundBrushes::Light, dark = ForegroundBrushes::Dark;
+    ForegroundBrushes labels;
 
     struct InkPath
     {
@@ -19,27 +19,14 @@ class QuickSettingsInk
     void Ink(xaml::FrameworkElement const& element, xaml::DependencyProperty const& prop,
         winrt::Windows::UI::Color color, std::vector<xaml::FrameworkElement>& kept)
     {
-        auto found = std::find_if(labels.begin(), labels.end(), [&](auto const& l) {
-            return l.property == prop && l.element.get() == element;
-        });
-        const auto current = element.ReadLocalValue(prop);
-        if (found != labels.end() && current == found->applied)
-        {
-            color.A = found->applied.Color().A;
-            if (found->applied.Color() != color) found->applied.Color(color);
-            kept.push_back(element);
-            return;
-        }
-        if (current != xaml::DependencyProperty::UnsetValue() && !current.try_as<media::SolidColorBrush>()) return;
-        const auto foreground = element.GetValue(prop).try_as<media::SolidColorBrush>();
-        if (!NeutralInk(foreground)) return;
-        color.A = foreground.Color().A;
-        const auto brush = media::SolidColorBrush(color);
-        brush.Opacity(foreground.Opacity());
-        element.SetValue(prop, brush);
-        if (found == labels.end()) labels.push_back({winrt::make_weak(element), prop, current, brush});
-        else { found->original = current; found->applied = brush; }
-        kept.push_back(element);
+        const auto useNativeOpacity = [&](auto const& local, auto& ink) -> std::optional<double> {
+            if (local != xaml::DependencyProperty::UnsetValue() && !local.template try_as<media::SolidColorBrush>()) return {};
+            const auto foreground = element.GetValue(prop).try_as<media::SolidColorBrush>();
+            if (!NeutralInk(foreground)) return {};
+            ink.A = foreground.Color().A;
+            return foreground.Opacity();
+        };
+        if (labels.Apply(element, prop, color, true, useNativeOpacity)) kept.push_back(element);
     }
     static bool LightOnFill(media::Brush const& fill, bool fallback)
     {
@@ -257,19 +244,6 @@ public:
         if (detail) PaintBluetoothRows(start, xamlRoot, lightInk, kept, bindRowRim);
     }
 
-    void Prune(std::vector<xaml::FrameworkElement> const& keptLabels)
-    {
-        std::erase_if(labels, [&](auto const& label) {
-            auto item = label.element.get();
-            if (item && std::find(keptLabels.begin(), keptLabels.end(), item) != keptLabels.end()) return false;
-            try { label.Restore(); } catch (...) {}
-            return true;
-        });
-    }
-
-    void Reset() noexcept
-    {
-        for (auto const& label : labels) try { label.Restore(); } catch (...) {}
-        labels.clear();
-    }
+    void Prune(std::vector<xaml::FrameworkElement> const& keptLabels) { labels.Prune(keptLabels); }
+    void Reset() noexcept { labels.Reset(); }
 };

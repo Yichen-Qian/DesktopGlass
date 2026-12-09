@@ -16,6 +16,7 @@
 #include "StartGlint.h"
 #include "BackdropBlur.h"
 #include "PopupGlass.h"
+#include "PopupTextTone.h"
 #include "SearchGlass.h"
 #include "ShellHost.h"
 #include "GlassFrameReader.h"
@@ -292,6 +293,7 @@ struct Property
             applied = brush;
         }
         control.SetValue(property, applied);
+
     }
 
     void KeepMaterial(Mode mode)
@@ -352,7 +354,10 @@ struct Property
         auto image = applied.as<xaml::Media::ImageBrush>();
         if (optics->Render(bounds, scale, static_cast<float>(border.CornerRadius().TopLeft) * scale,
             pointer, finish, settings, source, true) &&
-            image.ImageSource() != optics->Bitmap()) image.ImageSource(optics->Bitmap());
+            image.ImageSource() != optics->Bitmap())
+        {
+            image.ImageSource(optics->Bitmap());
+        }
     }
 
     void PaintInset(HWND relay, xaml::FrameworkElement const& panel, RECT panelBounds, float scale,
@@ -580,7 +585,9 @@ struct ThreadStyle
                     catch (...) { glint.Hide(); }
             }
             else for (auto& glint : glints) glint.Detach();
-            searchPage.Apply(mode != Mode::System, preferredTone == Tone::Light,
+            // The outer XAML plate can be styled before the page is ready.
+            // Keep the existing WebView effects behind the content bounds.
+            searchPage.Apply(Glass(mode), preferredTone == Tone::Light,
                 std::clamp(ReadControl(relay, L"DesktopGlass.StartMaterial.Blur") - 1, 0, 30),
                 ReadControl(relay, L"DesktopGlass.StartMaterial.Tint"), webX, webY);
             return;
@@ -618,8 +625,8 @@ struct ThreadStyle
             {
                 const auto brightness = frameReader.Backdrop().MeanBrightness(folderBounds);
                 const auto now = GetTickCount64();
-                if (folderTone == Tone::Auto) folderTone = brightness < .50f ? Tone::Light : Tone::Dark;
-                else if (folderTone == Tone::Light ? brightness >= .56f : brightness <= .45f)
+                if (folderTone == Tone::Auto) folderTone = popup_glass::InitialLightInk(brightness) ? Tone::Light : Tone::Dark;
+                else if (popup_glass::InkNeedsCorrection(folderTone == Tone::Light, brightness))
                 {
                     if (!folderToneSince) folderToneSince = now;
                 else if (now - folderToneSince >= 145)
@@ -963,8 +970,23 @@ struct Site : winrt::implements<Site, IObjectWithSite, IVisualTreeServiceCallbac
         return site ? site->QueryInterface(iid, value) : E_FAIL;
     }
 
-    HRESULT STDMETHODCALLTYPE OnElementStateChanged(InstanceHandle, VisualElementState, LPCWSTR) noexcept override
+    void ObserveSwitcher(InstanceHandle handle) noexcept
     {
+        try
+        {
+            if (!TaskbarHost()) return;
+            const auto window = popup_glass::InputSwitcherWindow();
+            if (!window) return;
+            foundation::IInspectable object;
+            if (FAILED(diagnostics->GetIInspectableFromHandle(handle,
+                reinterpret_cast<::IInspectable**>(winrt::put_abi(object))))) return;
+            popup_glass::ObserveInputSwitcher(window, object.try_as<xaml::FrameworkElement>());
+        } catch (...) {}
+    }
+
+    HRESULT STDMETHODCALLTYPE OnElementStateChanged(InstanceHandle handle, VisualElementState, LPCWSTR) noexcept override
+    {
+        ObserveSwitcher(handle);
         return S_OK;
     }
 
@@ -990,6 +1012,7 @@ struct Site : winrt::implements<Site, IObjectWithSite, IVisualTreeServiceCallbac
         VisualMutationType change) noexcept override
     {
         if (change != Add) return S_OK;
+        ObserveSwitcher(data.Handle);
         try
         {
             const std::wstring_view name(data.Name ? data.Name : L"");
@@ -1061,7 +1084,10 @@ struct Site : winrt::implements<Site, IObjectWithSite, IVisualTreeServiceCallbac
             {
                 if (auto border = control.try_as<xaml::Controls::Border>()) styles->searchPanel = winrt::make_weak(border);
             }
-            if (!search && panelBorder) styles->startPanel = winrt::make_weak(control);
+            if (!search && panelBorder)
+            {
+                styles->startPanel = winrt::make_weak(control);
+            }
             const auto [selectionOwner, shape] = search ?
                 std::pair{searchGlint ? control : nullptr, glass_optics::GlintShape::Search} : SelectionTarget(control);
             if (selectionOwner)

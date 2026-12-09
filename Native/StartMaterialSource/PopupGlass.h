@@ -1,5 +1,7 @@
 #pragma once
 
+#include <windows.h>
+#undef GetCurrentTime
 #include <winrt/Windows.UI.Xaml.h>
 #include <string_view>
 
@@ -13,6 +15,8 @@ struct Appearance
     int blur, bodyOpacity, material, textTone;
     unsigned int tint;
 };
+HWND InputSwitcherWindow() noexcept;
+void ObserveInputSwitcher(HWND window, winrt::Windows::UI::Xaml::FrameworkElement const& item);
 bool Relevant(Host host, std::wstring_view name, std::wstring_view type);
 void Observe(Host host, winrt::Windows::UI::Xaml::FrameworkElement const& element, bool early = false);
 void FindMenus(Host host, winrt::Windows::UI::Xaml::XamlRoot const& root);

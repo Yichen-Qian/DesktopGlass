@@ -16,6 +16,7 @@ public:
 
 private:
     glass_optics::Backdrop backdrop;
+    glass_optics::Backdrop staging;
     winrt::handle mapping;
     void* mappedPixels = nullptr;
     LONG lastGlassSequence = 0;

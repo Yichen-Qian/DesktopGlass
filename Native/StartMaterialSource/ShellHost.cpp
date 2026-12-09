@@ -95,4 +95,9 @@ Tone GetTone(HWND relay)
     if (!value) value = ReadControl(relay, L"DesktopGlass.StartMaterial.BackdropTone");
     return value >= 0 && value <= static_cast<int>(Tone::Dark) ? static_cast<Tone>(value) : Tone::Auto;
 }
+
+Tone GetTaskbarTone()
+{
+    return GetTone(FindWindowW(nullptr, taskbarControlTitle));
+}
 }

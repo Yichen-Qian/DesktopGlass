@@ -192,6 +192,21 @@ static void CheckComponentIsolation()
 {
     const string currentName = "DesktopGlass.StartMaterial.v83.dll";
     const string currentPath = @"C:\DesktopGlass\Material\DesktopGlass.StartMaterial.v83.dll";
+    // Start can connect to a running validated host even before a menu HWND is visible.
+    var fallbackCalls = 0;
+    uint RunningHost() { fallbackCalls++; return 42; }
+    Require(ShellHostConnection.ResolveHostPid(ShellArea.Start, 0, RunningHost) == 42 && fallbackCalls == 1);
+    Require(ShellHostConnection.ResolveHostPid(ShellArea.Start, 77, RunningHost) == 77 && fallbackCalls == 1);
+    Require(ShellHostConnection.ResolveHostPid(ShellArea.Start, 0, () => 0) == 0);
+    Require(ShellHostConnection.ResolveHostPid(ShellArea.Search, 0, RunningHost) == 42 && fallbackCalls == 2);
+    Require(ShellHostConnection.ResolveHostPid(ShellArea.Taskbar, 0, RunningHost) == 0 && fallbackCalls == 2);
+    Require(ShellHostConnection.ResolveHostPid(ShellArea.Flyouts, 0, RunningHost) == 42 && fallbackCalls == 3);
+    Require(ShellHostConnection.ShouldAttempt(42, 0, 10, 1000, false, false));
+    Require(!ShellHostConnection.ShouldAttempt(42, 42, 10, 1000, false, false));
+    Require(ShellHostConnection.ShouldAttempt(42, 42, 10, 1000, true, false));
+    Require(!ShellHostConnection.ShouldAttempt(42, 42, 20, 1000, true, true));
+    Require(ShellHostConnection.ShouldAttempt(91, 42, 20, 1000, false, true));
+    Require(!ShellHostConnection.ShouldAttempt(0, 42, 20, 1000, true, false));
     Require(ShellHostConnection.IsVersionedComponentName(currentName));
     Require(ShellHostConnection.IsVersionedComponentName("DesktopGlass.StartMaterial.v77.dll"));
     Require(!ShellHostConnection.IsVersionedComponentName("DesktopGlass.StartMaterial.dll"));

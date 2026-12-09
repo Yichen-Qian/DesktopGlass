@@ -8,6 +8,10 @@
 #include <winrt/Windows.UI.Xaml.Media.h>
 #include "PopupGlass.h"
 #include "PopupTextTone.h"
+#include "ImeMenuIdentity.h"
+#include "PopupPlacement.h"
+#include "SwitcherPlateIdentity.h"
+#include <array>
 #include "ShellHost.h"
 #include "GlassOptics.h"
 #include "BackdropBlur.h"
@@ -31,9 +35,77 @@ namespace primitives = panes::Primitives;
 namespace popup_glass {
 namespace {
 enum class Part { None, Plate, Nested, Menu, JumpText, DetailPlate };
-enum class Placement { Missing, OccludedByInput, Visible };
 thread_local std::vector<winrt::weak_ref<xaml::FrameworkElement>> jumpTextRoots;
 thread_local long lastBackdropSequence = 0;
+
+// The calendar/notification region may replace its clear opening brush at
+// first layout. Reassert it only during the existing short reveal window.
+enum class CalendarOpening : unsigned { Calendar, Notifications };
+
+std::optional<CalendarOpening> CalendarOpeningKind(xaml::FrameworkElement const& item) noexcept
+{
+    try
+    {
+        if (!shell_host::FlyoutHost()) return std::nullopt;
+        const auto name = item.Name();
+        if (name == L"CalendarCenterGrid") return CalendarOpening::Calendar;
+        if (name == L"NotificationCenterGrid") return CalendarOpening::Notifications;
+    } catch (...) {}
+    return std::nullopt;
+}
+
+void RecoverCalendarOpening(xaml::FrameworkElement const& item, ULONGLONG now) noexcept;
+
+struct CalendarOpeningWatch
+{
+    winrt::weak_ref<xaml::FrameworkElement> target;
+    xaml::DependencyProperty property{nullptr};
+    winrt::weak_ref<media::Brush> clearBrush;
+    ULONGLONG deadline{};
+};
+thread_local std::array<CalendarOpeningWatch, 2> calendarOpeningWatches;
+thread_local std::optional<winrt::event_token> calendarOpeningRender;
+
+void WatchCalendarOpening(CalendarOpening kind, xaml::FrameworkElement const& item,
+    xaml::DependencyProperty const& property, media::Brush const& brush) noexcept
+{
+    try
+    {
+        auto& watch = calendarOpeningWatches[static_cast<unsigned>(kind)];
+        if (!watch.deadline)
+            watch = {winrt::make_weak(item), property, winrt::make_weak(brush), GetTickCount64() + 320};
+        if (calendarOpeningRender) return;
+        calendarOpeningRender = media::CompositionTarget::Rendering([](auto const&, auto const&) noexcept
+        {
+            const auto now = GetTickCount64();
+            bool watching = false;
+            for (auto const& entry : calendarOpeningWatches)
+            {
+                if (!entry.deadline || now >= entry.deadline) continue;
+                try
+                {
+                    const auto target = entry.target.get();
+                    if (!target) continue;
+                    watching = true;
+                    const auto root = target.XamlRoot();
+                    if (!target.IsLoaded() || !root || !root.IsHostVisible() ||
+                        target.Visibility() != xaml::Visibility::Visible) continue;
+                    const auto value = target.GetValue(entry.property).try_as<media::Brush>();
+                    if (value && value == entry.clearBrush.get()) continue;
+                    const auto solid = value.try_as<media::SolidColorBrush>();
+                    if (solid && solid.Color().A <= (glass_optics::ClearHitFill >> 24)) continue;
+                    if (value.try_as<media::ImageBrush>()) continue;
+                    RecoverCalendarOpening(target, now);
+                } catch (...) {}
+            }
+            if (!watching && calendarOpeningRender)
+            {
+                try { media::CompositionTarget::Rendering(*calendarOpeningRender); } catch (...) {}
+                calendarOpeningRender.reset();
+            }
+        });
+    } catch (...) {}
+}
 
 Part Locate(Host host, std::wstring_view name, std::wstring_view type)
 {
@@ -68,6 +140,36 @@ bool EmptyTaskbarMenu(xaml::FrameworkElement const& item)
     return false;
 }
 
+bool ImeRoot(panes::MenuFlyoutPresenter const& presenter)
+{
+    if (!presenter) return false;
+    const auto entries = presenter.Items();
+    if (entries.Size() > 16) return false;
+    // Match the two observed branch models plus the native toggle, not
+    // the common popup class, arbitrary coordinates, or item count.
+    unsigned labels = 0;
+    bool toggle = false;
+    for (auto const& entry : entries)
+    {
+        if (auto branch = entry.try_as<panes::MenuFlyoutSubItem>(); branch)
+            labels |= ImeSubmenuLabel(branch.Text());
+        if (entry.try_as<panes::ToggleMenuFlyoutItem>()) toggle = true;
+    }
+    return ConfirmedImeMenu(labels, toggle, EmptyTaskbarMenu(presenter));
+}
+
+bool SameImeBranch(panes::MenuFlyoutPresenter const& child, panes::MenuFlyoutSubItem const& branch)
+{
+    const auto visible = child.Items();
+    const auto model = branch.Items();
+    const auto count = visible.Size();
+    if (!count || count > 16 || count != model.Size()) return false;
+    for (uint32_t i = 0; i < count; ++i)
+        if (visible.GetAt(i) != model.GetAt(i).as<winrt::Windows::Foundation::IInspectable>()) return false;
+    return true;
+}
+
+bool ImePopupPlacement(xaml::FrameworkElement const& item, RECT& bounds, float& scale, bool& recognized);
 enum class PowerCommand { Other, Shutdown, Restart };
 
 PowerCommand IsPowerCommand(panes::MenuFlyoutItem const& item)
@@ -145,6 +247,27 @@ bool InputSwitcherOwnsHit(HWND window)
     return owner && owner == explorer;
 }
 
+// A dismiss window can intercept the entire calendar host, not just the
+// rectangle of the keyboard chooser. Do not feed that transient window to the
+// calendar backdrop sampler or mistake it for the calendar closing.
+bool InputSwitcherOverlaps(RECT const& host)
+{
+    constexpr wchar_t const* classes[]{L"Shell_InputSwitchDismissOverlay", L"Shell_InputSwitchTopLevelWindow"};
+    for (auto name : classes)
+    {
+        HWND overlay = nullptr;
+        while ((overlay = FindWindowExW(nullptr, overlay, name, nullptr)))
+        {
+            RECT bounds{}, overlap{};
+            DWORD cloaked = 0;
+            if (IsWindowVisible(overlay) && InputSwitcherOwnsHit(overlay) &&
+                (!(SUCCEEDED(DwmGetWindowAttribute(overlay, DWMWA_CLOAKED, &cloaked, sizeof(cloaked)))) || !cloaked) &&
+                GetWindowRect(overlay, &bounds) && IntersectRect(&overlap, &host, &bounds)) return true;
+        }
+    }
+    return false;
+}
+
 bool AdjacentToTaskbar(RECT const& popup, DWORD thread, float scale)
 {
     constexpr wchar_t const* classes[]{L"Shell_TrayWnd", L"Shell_SecondaryTrayWnd"};
@@ -169,7 +292,8 @@ bool AdjacentToTaskbar(RECT const& popup, DWORD thread, float scale)
     return false;
 }
 
-bool WindowedMenuBounds(xaml::FrameworkElement const& item, RECT& bounds, float& scale)
+bool WindowedMenuBounds(xaml::FrameworkElement const& item, RECT& bounds, float& scale,
+    bool ime = false, RECT const* parent = nullptr, HWND parentWindow = nullptr, HWND* matched = nullptr)
 {
     const auto root = item.XamlRoot();
     if (!root) return false;
@@ -179,6 +303,13 @@ bool WindowedMenuBounds(xaml::FrameworkElement const& item, RECT& bounds, float&
     if (width < 32 || height < 24) return false;
     HWND next = nullptr;
     LONG best = LONG_MAX;
+    HWND winner = nullptr;
+    const auto nearParent = [&](RECT const& popup) {
+        const auto margin = static_cast<LONG>(std::lround(36.f * scale));
+        if (!parent) return false;
+        return popup.top < parent->bottom && popup.bottom > parent->top &&
+            std::min(std::abs(popup.left - parent->right), std::abs(popup.right - parent->left)) <= margin;
+    };
     while ((next = FindWindowExW(nullptr, next, L"Xaml_WindowedPopupClass", nullptr)))
     {
         DWORD cloaked = 0;
@@ -188,19 +319,39 @@ bool WindowedMenuBounds(xaml::FrameworkElement const& item, RECT& bounds, float&
         if (!thread || owner != GetCurrentProcessId() || !IsWindowVisible(next) ||
             !GetWindowRect(next, &outer) ||
             (SUCCEEDED(DwmGetWindowAttribute(next, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) && cloaked) ||
-            !AdjacentToTaskbar(outer, thread, scale)) continue;
+            (parent ? !nearParent(outer) : (!ime && !AdjacentToTaskbar(outer, thread, scale)))) continue;
+        if (ime)
+        {
+            // This exception to the input overlay filter is only for a
+            // confirmed IME presenter on this same Shell UI thread.
+            if (thread != GetCurrentThreadId() || next == parentWindow) continue;
+            const auto popupOwner = GetWindow(next, GW_OWNER);
+            wchar_t ownerClass[64]{};
+            GetClassNameW(popupOwner, ownerClass, ARRAYSIZE(ownerClass));
+            const std::wstring_view cls(ownerClass);
+            DWORD trayOwner = 0;
+            const auto trayThread = GetWindowThreadProcessId(popupOwner, &trayOwner);
+            const bool ownedByTray = trayOwner == owner && trayThread == thread &&
+                (cls == L"Shell_TrayWnd" || cls == L"Shell_SecondaryTrayWnd");
+            // The tray can slide off-screen while its owned IME menu
+            // remains visible. Validate the owner without its position.
+            if (!ownedByTray && !(parentWindow && popupOwner == parentWindow)) continue;
+        }
         const auto x = outer.right - outer.left - width;
         const auto y = outer.bottom - outer.top - height;
         // Windowed XAML menus include a shadow gutter on all four sides.
         if (x < -2 || y < -2 || x > 40 * scale || y > 40 * scale) continue;
         const POINT center{(outer.left + outer.right) / 2, (outer.top + outer.bottom) / 2};
-        if (GetAncestor(WindowFromPoint(center), GA_ROOT) != next || HasInputMenuOverlay(thread)) continue;
+        if (GetAncestor(WindowFromPoint(center), GA_ROOT) != next || (!ime && HasInputMenuOverlay(thread))) continue;
+        if (ime && winner) return false;
         const auto score = std::abs(x - y);
         if (score >= best) continue;
         best = score;
+        winner = next;
         bounds = {outer.left + x / 2, outer.top + y / 2, outer.left + x / 2 + width, outer.top + y / 2 + height};
     }
-    return best != LONG_MAX;
+    if (matched) *matched = winner;
+    return winner != nullptr;
 }
 
 Placement ScreenBounds(xaml::FrameworkElement const& item, RECT& bounds, float& scale, bool windowedMenu)
@@ -216,6 +367,8 @@ Placement ScreenBounds(xaml::FrameworkElement const& item, RECT& bounds, float& 
         return Placement::Missing;
     const auto name = item.Name();
     const bool quickSettings = name == L"ControlCenterRegion" || name == L"MediaTransportControlsRegion";
+    const bool calendar = name == L"CalendarCenterGrid" || name == L"NotificationCenterGrid";
+    const bool jumpList = IsJumpList(item);
     auto placement = Placement::Missing;
     HWND next = nullptr;
     while ((next = FindWindowExW(nullptr, next, nullptr, nullptr)))
@@ -233,9 +386,14 @@ Placement ScreenBounds(xaml::FrameworkElement const& item, RECT& bounds, float& 
         DWORD visibleOwner = 0;
         const auto hit = WindowFromPoint(center);
         GetWindowThreadProcessId(hit, &visibleOwner);
-        if (visibleOwner == owner) return Placement::Visible;
-        if (quickSettings && InputSwitcherOwnsHit(GetAncestor(hit, GA_ROOT)))
-            placement = Placement::OccludedByInput;
+        const bool inputOwnsHit = (quickSettings || calendar || jumpList) &&
+            InputSwitcherOwnsHit(GetAncestor(hit, GA_ROOT));
+        const bool inputOverlap = !inputOwnsHit &&
+            ((calendar && InputSwitcherOverlaps(window)) || (jumpList && InputSwitcherOverlaps(bounds)));
+        const auto resolved = ResolvePopupHit(calendar || jumpList, quickSettings,
+            visibleOwner == owner, inputOwnsHit, inputOverlap);
+        if (resolved == Placement::Visible) return resolved;
+        if (resolved == Placement::OccludedByInput) placement = resolved;
     }
     return placement;
 }
@@ -297,6 +455,83 @@ struct TextColor
     }
 };
 
+// Callers choose eligible controls and whether to preserve native opacity.
+class ForegroundBrushes
+{
+    std::vector<TextColor> entries;
+
+    auto Find(xaml::FrameworkElement const& element, xaml::DependencyProperty const& property)
+    {
+        return std::find_if(entries.begin(), entries.end(), [&](auto const& entry) {
+            return entry.property == property && entry.element.get() == element;
+        });
+    }
+
+public:
+    static constexpr winrt::Windows::UI::Color Light{255,250,251,253}, Dark{255,18,24,34};
+
+    bool Empty() const noexcept { return entries.empty(); }
+
+    void RemoveExpired()
+    {
+        std::erase_if(entries, [](auto const& entry) { return !entry.element.get(); });
+    }
+
+    void Remove(xaml::FrameworkElement const& element, xaml::DependencyProperty const& property)
+    {
+        if (auto found = Find(element, property); found != entries.end())
+        {
+            found->Restore();
+            entries.erase(found);
+        }
+    }
+
+    template<typename AllowNewBrush>
+    bool Apply(xaml::FrameworkElement const& element, xaml::DependencyProperty const& property,
+        winrt::Windows::UI::Color color, bool preserveAlpha, AllowNewBrush const& allowNewBrush)
+    {
+        auto found = Find(element, property);
+        const auto current = element.ReadLocalValue(property);
+        if (found != entries.end() && found->applied && current == found->applied)
+        {
+            if (preserveAlpha) color.A = found->applied.Color().A;
+            if (found->applied.Color() != color) found->applied.Color(color);
+            return true;
+        }
+
+        const auto opacity = allowNewBrush(current, color);
+        if (!opacity) return false;
+        const auto brush = media::SolidColorBrush(color);
+        if (*opacity != 1.) brush.Opacity(*opacity);
+        element.SetValue(property, brush);
+        if (found == entries.end()) entries.push_back({winrt::make_weak(element), property, current, brush});
+        else { found->original = current; found->applied = brush; }
+        return true;
+    }
+
+    void Apply(xaml::FrameworkElement const& element, xaml::DependencyProperty const& property,
+        winrt::Windows::UI::Color color)
+    {
+        Apply(element, property, color, false, [](auto const&, auto&) -> std::optional<double> { return 1.; });
+    }
+
+    void Prune(std::vector<xaml::FrameworkElement> const& kept)
+    {
+        std::erase_if(entries, [&](auto const& entry) {
+            const auto node = entry.element.get();
+            if (node && std::find(kept.begin(), kept.end(), node) != kept.end()) return false;
+            try { entry.Restore(); } catch (...) {}
+            return true;
+        });
+    }
+
+    void Reset() noexcept
+    {
+        for (auto const& entry : entries) try { entry.Restore(); } catch (...) {}
+        entries.clear();
+    }
+};
+
 struct ChromeOverride
 {
     xaml::DependencyProperty property{nullptr};
@@ -318,6 +553,46 @@ struct ChromeOverride
         else item.SetValue(property, original);
     }
 };
+
+void PreparePanelOutline(xaml::FrameworkElement const& item, std::vector<ChromeOverride>& chrome, bool plate)
+{
+    if (chrome.empty())
+    {
+        const auto suppress = [&](xaml::DependencyProperty const& property,
+            winrt::Windows::Foundation::IInspectable const& value) {
+            chrome.push_back({property, nullptr, value});
+        };
+        const auto transparent = media::SolidColorBrush({0,0,0,0});
+        constexpr double radius = material_protocol::PanelRadius;
+        const auto corners = winrt::box_value(xaml::CornerRadius{radius, radius, radius, radius});
+        const auto outer = winrt::box_value(panes::BackgroundSizing::OuterBorderEdge);
+        if (item.try_as<panes::Grid>())
+        {
+            suppress(panes::Grid::BorderBrushProperty(), transparent);
+            if (plate)
+            {
+                suppress(panes::Grid::CornerRadiusProperty(), corners);
+                suppress(panes::Grid::BackgroundSizingProperty(), outer);
+            }
+        }
+        else if (item.try_as<panes::Border>())
+        {
+            suppress(panes::Border::BorderBrushProperty(), transparent);
+            if (plate)
+            {
+                suppress(panes::Border::CornerRadiusProperty(), corners);
+                suppress(panes::Border::BackgroundSizingProperty(), outer);
+            }
+        }
+        else if (plate && item.try_as<panes::Control>())
+        {
+            suppress(panes::Control::BorderBrushProperty(), transparent);
+            suppress(panes::Control::CornerRadiusProperty(), corners);
+        }
+        suppress(xaml::UIElement::ShadowProperty(), nullptr);
+    }
+    for (auto& paint : chrome) try { paint.Set(item); } catch (...) {}
+}
 
 bool NeutralBrush(winrt::Windows::Foundation::IInspectable const& value)
 {
@@ -374,6 +649,8 @@ bool HasNativeQuickActionFill(xaml::DependencyObject const& node, unsigned depth
         if (HasNativeQuickActionFill(media::VisualTreeHelper::GetChild(node, i), depth + 1)) return true;
     return false;
 }
+
+enum class SelectionScope { Default, InputSwitcher };
 
 struct SelectionEffects
 {
@@ -456,7 +733,8 @@ struct SelectionEffects
         });
     }
 
-    void Bind(xaml::FrameworkElement const& root, bool jumpList, bool quickSettings)
+    void Bind(xaml::FrameworkElement const& root, bool jumpList, bool quickSettings,
+        SelectionScope scope = SelectionScope::Default)
     {
         std::erase_if(chrome, [](auto const& entry) { return !entry.element.get(); });
         std::erase_if(frames, [](auto const& entry) { return !entry.frame.get(); });
@@ -467,6 +745,30 @@ struct SelectionEffects
             entry.Detach();
             return true;
         });
+
+        if (scope == SelectionScope::InputSwitcher)
+        {
+            unsigned remaining = 240;
+            const auto visitRows = [&](auto&& self, xaml::DependencyObject const& node, unsigned depth) -> void {
+                if (!node || depth > 12 || !remaining) return;
+                --remaining;
+                if (depth)
+                    if (auto row = node.try_as<xaml::FrameworkElement>(); row && row.IsLoaded() &&
+                        row.Visibility() == xaml::Visibility::Visible &&
+                        SwitcherListRow(bool(row.try_as<panes::ListViewItem>() || row.try_as<primitives::ToggleButton>()),
+                            row.ActualWidth(), row.ActualHeight(), root.ActualWidth(), root.ActualHeight()))
+                    {
+                        if (std::none_of(items.begin(), items.end(),
+                            [&](auto const& entry) { return entry.element.get() == row; }))
+                            items.push_back({winrt::make_weak(row), glass_optics::GlintShape::Button, {}});
+                        return; // Never attach to the radio indicator or text inside the row.
+                    }
+                for (int n = 0, count = media::VisualTreeHelper::GetChildrenCount(node); n < count && remaining; ++n)
+                    self(self, media::VisualTreeHelper::GetChild(node, n), depth + 1);
+            };
+            visitRows(visitRows, root, 0);
+            return; // Native row resources, state brushes and selection setters remain untouched.
+        }
         unsigned visited = 0;
         const auto visit = [&](auto&& self, xaml::DependencyObject const& node, unsigned depth,
             xaml::FrameworkElement target, bool quickTile, bool activeTile) -> void {
@@ -546,12 +848,13 @@ struct SelectionEffects
     }
 
     void Paint(xaml::FrameworkElement const& root, xaml::FrameworkElement const& panel, RECT const& bounds, float scale,
-        POINT mouse, ULONGLONG now, bool lightSurface, bool jumpList, bool quickSettings)
+        POINT mouse, ULONGLONG now, bool lightSurface, bool jumpList, bool quickSettings,
+        SelectionScope scope = SelectionScope::Default)
     {
         if (now >= nextScan)
         {
             nextScan = now + (quickSettings ? 100 : 160);
-            Bind(root, jumpList, quickSettings);
+            Bind(root, jumpList, quickSettings, scope);
         }
         const winrt::Windows::Foundation::Numerics::float2 pointer{
             (mouse.x - bounds.left) / scale, (mouse.y - bounds.top) / scale};
@@ -563,7 +866,10 @@ struct SelectionEffects
                 const auto control = element.try_as<panes::Control>();
                 if (control && !control.IsEnabled()) { item.Hide(); continue; }
                 const auto row = element.try_as<panes::ListViewItem>();
-                const auto selected = (row && row.IsSelected()) || (control && control.FocusState() == xaml::FocusState::Keyboard);
+                auto selected = (row && row.IsSelected()) || (control && control.FocusState() == xaml::FocusState::Keyboard);
+                if (scope == SelectionScope::InputSwitcher)
+                    if (const auto toggle = element.try_as<primitives::ToggleButton>())
+                        if (const auto state = toggle.IsChecked(); state && state.Value()) selected = true;
                 item.Paint(panel, pointer, selected, lightSurface);
             } catch (...) { item.Hide(); }
         }
@@ -777,6 +1083,79 @@ bool MeasurePopupRim(glass_optics::Backdrop& backdrop, RECT const& bounds, float
     return backdrop.CaptureSmallRegion(area) && backdrop.Contains(bounds);
 }
 
+unsigned int PanelBodyColor(Appearance const& appearance, bool dark, bool popup) noexcept
+{
+    if (appearance.tint) return appearance.tint & 0xffffffu;
+    if (popup) return dark ? 0x152536u : 0xc0cdddu;
+    return dark ? 0x23344au : 0xd9e8f5u;
+}
+
+float MixBodyBrightness(float sampled, unsigned int rgb, unsigned int alpha) noexcept;
+float PopupRimBrightness(glass_optics::Backdrop const& backdrop, RECT const& bounds, float scale) noexcept;
+
+void VisitPopupForeground(ForegroundBrushes& textColors, xaml::DependencyObject const& node,
+    bool lightText, float brightness, bool quickSettings, bool jumpList, unsigned& visited,
+    int depth = 0, ForegroundGroup group = ForegroundGroup::Panel)
+{
+    constexpr auto lightInk = ForegroundBrushes::Light, darkInk = ForegroundBrushes::Dark;
+    const auto panelInk = lightText ? lightInk : darkInk;
+    const auto apply = [&](xaml::FrameworkElement const& element, xaml::DependencyProperty const& property,
+        winrt::Windows::UI::Color value, bool colored) {
+        if (colored) textColors.Remove(element, property);
+        else textColors.Apply(element, property, value);
+    };
+    if (depth > 30 || ++visited > 2400) return;
+    if (auto element = node.try_as<xaml::FrameworkElement>())
+    {
+        if (depth > 0 && group != ForegroundGroup::Accent)
+        {
+            const auto local = LocalForeground(element, brightness, quickSettings);
+            if (local != ForegroundGroup::Panel) group = local;
+        }
+        const bool colored = group == ForegroundGroup::Accent;
+        const auto ink = group == ForegroundGroup::Light ? lightInk :
+            group == ForegroundGroup::Dark ? darkInk : panelInk;
+        xaml::DependencyProperty property{nullptr};
+        if (element.try_as<panes::TextBlock>()) property = panes::TextBlock::ForegroundProperty();
+        else if (element.try_as<panes::RichTextBlock>()) property = panes::RichTextBlock::ForegroundProperty();
+        else if (element.try_as<panes::ContentPresenter>()) property = panes::ContentPresenter::ForegroundProperty();
+        else if (element.try_as<panes::MenuFlyoutItemBase>() ||
+            (jumpList && winrt::get_class_name(element).starts_with(L"JumpViewUI.") && element.try_as<panes::Control>()))
+            property = panes::Control::ForegroundProperty();
+        else if (auto bitmap = element.try_as<panes::BitmapIcon>(); bitmap)
+        {
+            if (bitmap.ShowAsMonochrome()) property = panes::IconElement::ForegroundProperty();
+        }
+        else if (element.try_as<panes::FontIcon>() || element.try_as<panes::SymbolIcon>() || element.try_as<panes::PathIcon>())
+            property = panes::IconElement::ForegroundProperty();
+        if (property) apply(element, property, ink, colored);
+        if (auto calendar = element.try_as<panes::CalendarView>(); calendar)
+        {
+            auto muted = ink;
+            muted.A = 168;
+            apply(element, panes::CalendarView::CalendarItemForegroundProperty(), ink, colored);
+            apply(element, panes::CalendarView::OutOfScopeForegroundProperty(), muted, colored);
+            apply(element, panes::CalendarView::DisabledForegroundProperty(), muted, colored);
+        }
+    }
+    for (int i = 0, count = media::VisualTreeHelper::GetChildrenCount(node); i < count; ++i)
+        VisitPopupForeground(textColors, media::VisualTreeHelper::GetChild(node, i),
+            lightText, brightness, quickSettings, jumpList, visited, depth + 1, group);
+}
+
+#include "InputSwitcherGlass.inl"
+
+float MixBodyBrightness(float sampled, unsigned int rgb, unsigned int alpha) noexcept
+{
+    const auto base = (.2126f * ((rgb >> 16) & 255) + .7152f * ((rgb >> 8) & 255) + .0722f * (rgb & 255)) / 255.f;
+    return std::lerp(sampled, base, alpha / 255.f);
+}
+
+float PopupRimBrightness(glass_optics::Backdrop const& backdrop, RECT const& bounds, float scale) noexcept
+{
+    return backdrop.SurroundingBrightness(bounds, static_cast<int>(std::lround(18.f * scale)));
+}
+
 void QueueJumpForeground(xaml::FrameworkElement const& item, ULONGLONG now) noexcept;
 
 struct Style
@@ -802,7 +1181,7 @@ struct Style
     ULONGLONG nextCapture = 0;
     xaml::ElementTheme originalTheme = xaml::ElementTheme::Default;
     bool changedTheme = false;
-    std::vector<TextColor> textColors;
+    ForegroundBrushes textColors;
     TextTone textTone;
     std::optional<bool> quickInk;
     RECT quickBounds{};
@@ -814,6 +1193,10 @@ struct Style
     ULONGLONG revealDeadline = 0;
     bool openingClear = false;
     bool standbyClear = false;
+    std::optional<bool> jumpOpeningInk;
+    bool jumpInkMeasured = false;
+    bool imePaint = false, imePrimed = false;
+    ULONGLONG imeMissingAt = 0;
 
     bool RecognizeMenu(xaml::FrameworkElement const& item)
     {
@@ -833,6 +1216,8 @@ struct Style
         const auto fill = glass_optics::ClearHitFill;
         Set(item, media::SolidColorBrush({static_cast<uint8_t>(fill >> 24),
             static_cast<uint8_t>(fill >> 16), static_cast<uint8_t>(fill >> 8), static_cast<uint8_t>(fill)}));
+        if (const auto panel = CalendarOpeningKind(item))
+            WatchCalendarOpening(*panel, item, property, latest);
     }
 
     void BeginClearOpening(xaml::FrameworkElement const& item, ULONGLONG now)
@@ -842,7 +1227,12 @@ struct Style
         sequenceAtOpening = lastBackdropSequence;
         revealDeadline = now + 240;
         openingBindDeadline = revealDeadline;
-        if (IsJumpList(item)) QueueJumpForeground(item, now);
+        if (IsJumpList(item))
+        {
+            jumpOpeningInk.reset();
+            jumpInkMeasured = false;
+            QueueJumpForeground(item, now);
+        }
     }
 
     void CoverOpening(xaml::FrameworkElement const& item, ULONGLONG now)
@@ -885,157 +1275,93 @@ struct Style
     {
         if (now < nextChromePass) return;
         nextChromePass = now + 150;
-        if (chrome.empty())
-        {
-            const auto suppress = [&](xaml::DependencyProperty const& property,
-                winrt::Windows::Foundation::IInspectable const& value) {
-                chrome.push_back({property, nullptr, value});
-            };
-            const auto transparent = media::SolidColorBrush({0,0,0,0});
-            constexpr double radius = material_protocol::PanelRadius;
-            const auto corners = winrt::box_value(xaml::CornerRadius{radius, radius, radius, radius});
-            const auto outer = winrt::box_value(panes::BackgroundSizing::OuterBorderEdge);
-            const bool plate = part != Part::Nested;
-            if (item.try_as<panes::Grid>())
-            {
-                suppress(panes::Grid::BorderBrushProperty(), transparent);
-                if (plate)
-                {
-                    suppress(panes::Grid::CornerRadiusProperty(), corners);
-                    suppress(panes::Grid::BackgroundSizingProperty(), outer);
-                }
-            }
-            else if (item.try_as<panes::Border>())
-            {
-                suppress(panes::Border::BorderBrushProperty(), transparent);
-                if (plate)
-                {
-                    suppress(panes::Border::CornerRadiusProperty(), corners);
-                    suppress(panes::Border::BackgroundSizingProperty(), outer);
-                }
-            }
-            else if (plate && item.try_as<panes::Control>())
-            {
-                suppress(panes::Control::BorderBrushProperty(), transparent);
-                suppress(panes::Control::CornerRadiusProperty(), corners);
-            }
-            suppress(xaml::UIElement::ShadowProperty(), nullptr);
-        }
-        for (auto& paint : chrome) try { paint.Set(item); } catch (...) {}
+        PreparePanelOutline(item, chrome, part != Part::Nested);
+    }
+
+    std::optional<bool> JumpOpeningInk(int preferred)
+    {
+        if (preferred) return TextTone::SharedInk(preferred, 0);
+        if (!jumpOpeningInk)
+            jumpOpeningInk = TextTone::SharedInk(0, static_cast<int>(shell_host::GetTaskbarTone()));
+        return jumpOpeningInk;
+    }
+
+    void PrimeSharedJumpInk(xaml::FrameworkElement const& plate, Appearance const& appearance, ULONGLONG now)
+    {
+        if (!openingClear || jumpInkMeasured) return;
+        const auto tone = JumpOpeningInk(appearance.textTone);
+        const auto root = TextRoot(plate, true);
+        if (!tone || !root || root.Name() != L"JumpListGrid") return;
+        nextTextPass = 0;
+        PaintText(plate, root, now, *tone, *tone ? .2f : .8f, true);
     }
 
     bool PrimeJumpForeground(xaml::FrameworkElement const& plate, Appearance const& appearance, ULONGLONG now)
     {
         if (!openingClear) return true;
+        if (appearance.textTone == 0 && JumpOpeningInk(0))
+        {
+            // The rendering callback can bind newly materialized rows, but
+            // an opening backdrop must not veto an available inherited tone.
+            PrimeSharedJumpInk(plate, appearance, now);
+            return false;
+        }
         const auto root = TextRoot(plate, true);
-        if (!root || root.Name() != L"JumpListGrid" || !plate.IsLoaded()) return false;
+        if (!root || root.Name() != L"JumpListGrid" || !plate.IsLoaded())
+        {
+            PrimeSharedJumpInk(plate, appearance, now);
+            return false;
+        }
         const auto dark = plate.ActualTheme() == xaml::ElementTheme::Dark;
         RECT bounds{};
         float scale = 1.f;
         std::optional<float> brightness;
         if (appearance.textTone == 0)
         {
-            if (ScreenBounds(plate, bounds, scale, false) != Placement::Visible) return false;
-            if ((!backdrop.Contains(bounds) && !MeasurePopupRim(backdrop, bounds, scale))) return false;
-            const auto rgb = appearance.tint ? appearance.tint & 0xffffffu : (dark ? 0x152536u : 0xc0cdddu);
-            const auto base = (.2126f * ((rgb >> 16) & 255) + .7152f * ((rgb >> 8) & 255) + .0722f * (rgb & 255)) / 255.f;
-            const auto alpha = std::max(3l, std::lround(appearance.bodyOpacity * 2.55f)) / 255.f;
-            brightness = std::lerp(backdrop.SurroundingBrightness(bounds,
-                static_cast<int>(std::lround(18.f * scale))), base, alpha);
+            if (ScreenBounds(plate, bounds, scale, false) != Placement::Visible ||
+                (!backdrop.Contains(bounds) && !MeasurePopupRim(backdrop, bounds, scale)))
+            {
+                PrimeSharedJumpInk(plate, appearance, now);
+                return false;
+            }
+            const auto alpha = static_cast<unsigned int>(std::max(3l, std::lround(appearance.bodyOpacity * 2.55f)));
+            brightness = MixBodyBrightness(PopupRimBrightness(backdrop, bounds, scale),
+                PanelBodyColor(appearance, dark, true), alpha);
         }
-        const auto tone = textTone.Update(appearance.textTone, brightness, now, !EqualRect(&toneBounds, &bounds));
+        const auto tone = textTone.Update(appearance.textTone, brightness, now, !EqualRect(&toneBounds, &bounds),
+            JumpOpeningInk(appearance.textTone));
         toneBounds = bounds;
         if (!tone) return false;
         nextTextPass = 0;
-        return PaintText(plate, root, now, *tone, brightness.value_or(dark ? .2f : .8f), true);
+        jumpInkMeasured = PaintText(plate, root, now, *tone, brightness.value_or(dark ? .2f : .8f), true);
+        return jumpInkMeasured;
     }
 
     bool PaintText(xaml::FrameworkElement const& background, xaml::FrameworkElement const& root, ULONGLONG now,
         bool lightText, float brightness, bool jumpList)
     {
-        if (now < nextTextPass) return !textColors.empty();
+        if (now < nextTextPass) return !textColors.Empty();
         nextTextPass = now + (textTone.InOpening(now) ? 0 : 110);
-        constexpr winrt::Windows::UI::Color lightInk{255,250,251,253}, darkInk{255,18,24,34};
-        const auto panelInk = lightText ? lightInk : darkInk;
-        std::erase_if(textColors, [](auto const& style) { return !style.element.get(); });
-        const auto apply = [&](xaml::FrameworkElement const& element, xaml::DependencyProperty const& property,
-            winrt::Windows::UI::Color value, bool colored) {
-            auto found = std::find_if(textColors.begin(), textColors.end(), [&](auto const& style) {
-                return style.property == property && style.element.get() == element;
-            });
-            if (colored)
-            {
-                if (found != textColors.end()) { found->Restore(); textColors.erase(found); }
-                return;
-            }
-            if (found == textColors.end())
-            {
-                textColors.push_back({winrt::make_weak(element), property});
-                found = std::prev(textColors.end());
-            }
-            if (!found->applied || element.ReadLocalValue(property) != found->applied)
-            {
-                found->original = element.ReadLocalValue(property);
-                found->applied = media::SolidColorBrush(value);
-                element.SetValue(property, found->applied);
-            }
-            else if (found->applied.Color() != value) found->applied.Color(value);
-        };
+        textColors.RemoveExpired();
         const bool quickSettings = background.Name() == L"ControlCenterRegion";
         unsigned visited = 0;
-        const auto visit = [&](auto&& self, xaml::DependencyObject const& node, int depth, ForegroundGroup group) -> void {
-            if (depth > 30 || ++visited > 2400) return;
-            if (auto element = node.try_as<xaml::FrameworkElement>())
-            {
-                if (depth > 0 && group != ForegroundGroup::Accent)
-                {
-                    const auto local = LocalForeground(element, brightness, quickSettings);
-                    if (local != ForegroundGroup::Panel) group = local;
-                }
-                const bool colored = group == ForegroundGroup::Accent;
-                const auto ink = group == ForegroundGroup::Light ? lightInk :
-                    group == ForegroundGroup::Dark ? darkInk : panelInk;
-                xaml::DependencyProperty property{nullptr};
-                if (element.try_as<panes::TextBlock>()) property = panes::TextBlock::ForegroundProperty();
-                else if (element.try_as<panes::RichTextBlock>()) property = panes::RichTextBlock::ForegroundProperty();
-                else if (element.try_as<panes::ContentPresenter>()) property = panes::ContentPresenter::ForegroundProperty();
-                else if (element.try_as<panes::MenuFlyoutItemBase>() ||
-                    (jumpList && winrt::get_class_name(element).starts_with(L"JumpViewUI.") && element.try_as<panes::Control>()))
-                    property = panes::Control::ForegroundProperty();
-                else if (auto bitmap = element.try_as<panes::BitmapIcon>(); bitmap)
-                {
-                    if (bitmap.ShowAsMonochrome()) property = panes::IconElement::ForegroundProperty();
-                }
-                else if (element.try_as<panes::FontIcon>() || element.try_as<panes::SymbolIcon>() || element.try_as<panes::PathIcon>())
-                    property = panes::IconElement::ForegroundProperty();
-                if (property) apply(element, property, ink, colored);
-                if (auto calendar = element.try_as<panes::CalendarView>(); calendar)
-                {
-                    auto muted = ink;
-                    muted.A = 168;
-                    apply(element, panes::CalendarView::CalendarItemForegroundProperty(), ink, colored);
-                    apply(element, panes::CalendarView::OutOfScopeForegroundProperty(), muted, colored);
-                    apply(element, panes::CalendarView::DisabledForegroundProperty(), muted, colored);
-                }
-            }
-            for (int i = 0, count = media::VisualTreeHelper::GetChildrenCount(node); i < count; ++i)
-                self(self, media::VisualTreeHelper::GetChild(node, i), depth + 1, group);
-        };
-        if (root) visit(visit, root, 0, ForegroundGroup::Panel);
+        if (root) VisitPopupForeground(textColors, root, lightText, brightness, quickSettings, jumpList, visited);
         if (jumpList)
         {
             std::erase_if(jumpTextRoots, [](auto const& entry) { return !entry.get(); });
             for (auto const& entry : jumpTextRoots)
                 if (auto row = entry.get(); row && row != root && row.IsLoaded() && row.XamlRoot() == background.XamlRoot())
-                    visit(visit, row, 0, ForegroundGroup::Panel);
+                    VisitPopupForeground(textColors, row, lightText, brightness, quickSettings, jumpList, visited);
         }
-        if (textColors.empty()) nextTextPass = 0;
-        return !textColors.empty();
+        if (textColors.Empty()) nextTextPass = 0;
+        return !textColors.Empty();
     }
 
     void Reset(xaml::FrameworkElement const& item, bool preserveQuickTiles = false)
     {
         revealDeadline = 0;
+        // Do not let IME foreground outlive our plate on a native fallback.
+        if (imePaint) textColors.Reset();
         if (latest && item.ReadLocalValue(property) == latest)
         {
             if (old == xaml::DependencyProperty::UnsetValue()) item.ClearValue(property);
@@ -1047,6 +1373,8 @@ struct Style
         windowedMenu = false;
         openingClear = false;
         standbyClear = false;
+        imePaint = imePrimed = false;
+        imeMissingAt = 0;
         openingBounds = {};
         firstSampleAfter = 0;
         nextCapture = 0;
@@ -1059,8 +1387,7 @@ struct Style
         openingBindDeadline = 0;
         if (changedTheme) item.RequestedTheme(originalTheme);
         changedTheme = false;
-        for (auto const& text : textColors) try { text.Restore(); } catch (...) {}
-        textColors.clear();
+        textColors.Reset();
         textTone = {};
         quickInk.reset();
         quickScale = 0;
@@ -1090,8 +1417,26 @@ struct Style
         const bool earlyPanelBody = enabled && KeepsClearWhileHidden();
         const auto root = enabled && item.IsLoaded() ? item.XamlRoot() : xaml::XamlRoot{nullptr};
         const bool loaded = static_cast<bool>(root);
-        const bool visible = loaded && root.IsHostVisible() &&
-            (!earlyPanelBody || item.Visibility() == xaml::Visibility::Visible);
+        RECT imeBounds{};
+        float imeScale = 1.f;
+        bool imeRecognized = false;
+        const bool imePlaced = loaded && part == Part::Menu && taskbarMenu &&
+            item.Visibility() == xaml::Visibility::Visible &&
+            ImePopupPlacement(item, imeBounds, imeScale, imeRecognized);
+        const bool visible = imePlaced || (loaded && root.IsHostVisible() &&
+            (!earlyPanelBody || item.Visibility() == xaml::Visibility::Visible));
+        if (enabled && (imePaint || imePrimed) && !imePlaced)
+        {
+            if (imePaint)
+            {
+                if (!imeMissingAt) imeMissingAt = now;
+                if (KeepImeDuringClose(now - imeMissingAt)) return;
+            }
+            else if (now < revealDeadline) return;
+            Reset(item);
+            return;
+        }
+        imeMissingAt = 0;
         if (earlyPanelBody && loaded && !visible)
         {
             // A warm reopen may reuse the same plate without a new Add callback.
@@ -1113,11 +1458,25 @@ struct Style
             Reset(item);
             return;
         }
+
+        if (imeRecognized && !imePlaced)
+        {
+            if (latest) Reset(item);
+            return;
+        }
+        if (imePlaced && !imePaint)
+        {
+            if (latest && !imePrimed) Reset(item);
+            if (!imePrimed || item.GetValue(property) != latest) SetOpeningBrush(item);
+            BeginClearOpening(item, now);
+            imePaint = true;
+        }
         if (standbyClear) BeginClearOpening(item, now);
         if (part == Part::Menu && !latest && !(taskbarMenu && EmptyTaskbarMenu(item)) &&
             !RecognizeMenu(item)) return;
         CoverOpening(item, now);
-        if ((startPowerMenu || jumpList) && openingClear && item.GetValue(property) != latest)
+        if (jumpList && openingClear && !jumpInkMeasured) PrimeSharedJumpInk(item, appearance, now);
+        if ((startPowerMenu || jumpList || imePlaced) && openingClear && item.GetValue(property) != latest)
         {
             // The native template may assign its acrylic after the presenter
             // was observed. Reclaim only the recognized power or Jump List plate.
@@ -1154,8 +1513,7 @@ struct Style
         const auto dark = nativeQuickSettings && appearance.textTone != 0 ?
             appearance.textTone == 1 : item.ActualTheme() == xaml::ElementTheme::Dark;
         const auto tint = appearance.tint;
-        const auto color = tint ? tint & 0xffffffu : usePopupAppearance ? (dark ? 0x152536u : 0xc0cdddu) :
-            dark ? 0x23344au : 0xd9e8f5u;
+        const auto color = PanelBodyColor(appearance, dark, usePopupAppearance);
         const auto bodyOpacity = appearance.bodyOpacity || usePopupAppearance ? appearance.bodyOpacity :
             appearance.material == 2 ? 72 : appearance.material == 1 ? 55 : 0;
         const auto alpha = static_cast<unsigned int>(std::lround(bodyOpacity * 2.55f));
@@ -1163,18 +1521,27 @@ struct Style
         const auto blur = appearance.blur;
         RECT bounds{};
         float scale = 1;
-        const auto placement = ScreenBounds(item, bounds, scale, windowedMenu);
+        const auto placement = imePlaced
+            ? (bounds = imeBounds, scale = imeScale, Placement::Visible)
+            : ScreenBounds(item, bounds, scale, windowedMenu);
         if (nativeQuickSettings)
         {
             quickBounds = bounds;
             quickScale = placement == Placement::Visible ? scale : 0.f;
+        }
+        if (jumpList && placement == Placement::OccludedByInput)
+        {
+            // Retain the last owned plate, ink and effects. A verified input
+            // window over a live menu should neither be sampled nor treated as closure.
+            placementLostAt = 0;
+            return;
         }
         if (placement != Placement::Visible)
         {
             if (selection) for (auto& entry : selection->items) entry.Hide();
             if (placement == Placement::OccludedByInput)
             {
-                // The switcher temporarily owns the hit test. Keep the existing plate without sampling it.
+                // The switcher temporarily covers the panel. Keep the existing plate and ink without sampling it.
                 placementLostAt = 0;
                 return;
             }
@@ -1201,23 +1568,31 @@ struct Style
         const bool waitsForScreen = !jumpList && shell_host::FlyoutHost() && preparingBody && appearance.textTone == 0 &&
             revealDeadline && now < revealDeadline && !freshScreen;
         if (waitsForScreen) return;
+        const auto inheritedInk = jumpList && (openingClear || !jumpInkMeasured)
+            ? JumpOpeningInk(appearance.textTone) : std::nullopt;
+        const bool waitingToCalibrate = jumpList && appearance.textTone == 0 && inheritedInk && !jumpInkMeasured;
+        const bool needFirstLiveSample = waitingToCalibrate && !opening;
+        bool rimSampled = false;
         const bool openingInk = preparingBody && appearance.textTone == 0;
-        if ((rimCanSample && ((!hasScreen || opening || appearance.textTone == 0) && now >= nextCapture)) ||
+        if (needFirstLiveSample || (rimCanSample && ((!hasScreen || opening || appearance.textTone == 0) && now >= nextCapture)) ||
             ((rimCanSample || openingInk) && !backdrop.Contains(bounds)))
         {
-            MeasurePopupRim(backdrop, bounds, scale);
+            rimSampled = MeasurePopupRim(backdrop, bounds, scale);
             if (rimCanSample) nextCapture = now + (opening ? 55 : 180);
         }
         const auto useLocal = backdrop.Contains(bounds) && (opening || !hasScreen);
         std::optional<float> brightness;
-        if (freshScreen || backdrop.Contains(bounds))
+        const bool holdInherited = waitingToCalibrate && (opening || !rimSampled);
+        if (!holdInherited && (freshScreen || backdrop.Contains(bounds)))
         {
-            const auto base = (.2126f * ((body >> 16) & 255) + .7152f * ((body >> 8) & 255) + .0722f * (body & 255)) / 255.f;
-            const auto sampled = freshScreen ? screen->MeanBrightness(bounds) :
-                backdrop.SurroundingBrightness(bounds, static_cast<int>(std::lround(18.f * scale)));
-            brightness = std::lerp(sampled, base, (body >> 24) / 255.f);
+            // The first correction needs a new sample taken after the glass
+            // brush was bound. Do not consume the early rim or an old relay frame.
+            const auto sampled = freshScreen && !needFirstLiveSample
+                ? screen->MeanBrightness(bounds) : PopupRimBrightness(backdrop, bounds, scale);
+            brightness = MixBodyBrightness(sampled, body, body >> 24);
         }
-        const auto tone = textTone.Update(appearance.textTone, brightness, now, !EqualRect(&toneBounds, &bounds));
+        const auto tone = textTone.Update(appearance.textTone, brightness, now, !EqualRect(&toneBounds, &bounds),
+            inheritedInk, holdInherited);
         toneBounds = bounds;
         if (nativeQuickSettings) quickInk = tone;
         if (tone || nativeQuickSettings)
@@ -1233,7 +1608,10 @@ struct Style
                     selection->Paint(root, item, bounds, scale, mouse, now, !*tone, jumpList, false);
                 }
                 // Other panels still coordinate their foreground with the glass.
-                const auto inkReady = PaintText(item, root, now, *tone, brightness.value_or(dark ? .2f : .8f), jumpList);
+                if (jumpList && !jumpInkMeasured && (brightness || holdInherited)) nextTextPass = 0;
+                const auto fallbackBrightness = holdInherited ? (*tone ? .2f : .8f) : (dark ? .2f : .8f);
+                const auto inkReady = PaintText(item, root, now, *tone, brightness.value_or(fallbackBrightness), jumpList);
+                if (jumpList && inkReady && (brightness || appearance.textTone != 0)) jumpInkMeasured = true;
                 if (!inkReady && preparingBody) return;
             }
 
@@ -1268,12 +1646,77 @@ struct Style
             const winrt::Windows::UI::Color fallback{static_cast<uint8_t>(std::max(3u, alpha)),
                 static_cast<uint8_t>(color >> 16), static_cast<uint8_t>(color >> 8), static_cast<uint8_t>(color)};
             if (!previous || previous.Color() != fallback || item.GetValue(property) != previous)
+            {
                 Set(item, media::SolidColorBrush(fallback));
+            }
         }
     }
 };
 
 thread_local std::vector<Style> styles;
+panes::MenuFlyoutPresenter FindImeParent(panes::MenuFlyoutPresenter const& presenter)
+{
+    if (!presenter) return nullptr;
+    auto root = presenter.XamlRoot();
+    if (!root) return nullptr;
+    for (auto const& entry : styles)
+    {
+        if (!entry.taskbarMenu || entry.part != Part::Menu) continue;
+        const auto parent = entry.element.get().try_as<panes::MenuFlyoutPresenter>();
+        if (!parent || parent == presenter || !parent.IsLoaded() || parent.XamlRoot() != root || !ImeRoot(parent)) continue;
+        for (auto const& node : parent.Items())
+            if (const auto branch = node.try_as<panes::MenuFlyoutSubItem>();
+                branch && ImeSubmenuLabel(branch.Text()) && SameImeBranch(presenter, branch))
+                return parent;
+    }
+    return nullptr;
+}
+
+bool KnownImeMenu(xaml::FrameworkElement const& item)
+{
+    const auto presenter = item.try_as<panes::MenuFlyoutPresenter>();
+    return presenter && (ImeRoot(presenter) || bool(FindImeParent(presenter)));
+}
+
+bool ImePopupPlacement(xaml::FrameworkElement const& item, RECT& bounds, float& scale, bool& recognized)
+{
+    const auto presenter = item.try_as<panes::MenuFlyoutPresenter>();
+    if (!presenter) return false;
+    if (ImeRoot(presenter))
+    {
+        recognized = true;
+        return WindowedMenuBounds(item, bounds, scale, true);
+    }
+    if (const auto parent = FindImeParent(presenter))
+    {
+        recognized = true;
+        RECT parentBounds{};
+        float parentScale = 1.f;
+        HWND window = nullptr;
+        if (WindowedMenuBounds(parent, parentBounds, parentScale, true, nullptr, nullptr, &window))
+            return WindowedMenuBounds(item, bounds, scale, true, &parentBounds, window);
+    }
+    return false;
+}
+void RecoverCalendarOpening(xaml::FrameworkElement const& item, ULONGLONG now) noexcept
+{
+    try
+    {
+        const auto entry = std::find_if(styles.begin(), styles.end(), [&](auto const& style) {
+            return style.part == Part::Plate && style.element.get() == item;
+        });
+        if (entry == styles.end() || (!entry->openingClear && !entry->standbyClear)) return;
+        const auto openingBrush = entry->latest.try_as<media::SolidColorBrush>();
+        if (!openingBrush || openingBrush.Color().A != (glass_optics::ClearHitFill >> 24) ||
+            item.GetValue(entry->property) == openingBrush) return;
+        if (entry->openingClear && now >= entry->revealDeadline) return;
+        const auto relay = shell_host::FindRelay();
+        if (!relay || shell_host::GetMode(relay) == shell_host::Mode::System) return;
+        const auto keepOpening = entry->openingClear;
+        entry->SetOpeningBrush(item);
+        entry->openingClear = keepOpening;
+    } catch (...) {}
+}
 thread_local std::optional<winrt::event_token> jumpForegroundRender;
 thread_local winrt::weak_ref<xaml::FrameworkElement> jumpForegroundPlate;
 thread_local ULONGLONG jumpForegroundDeadline = 0;
@@ -2217,7 +2660,18 @@ void PrimeStyle(Style& style, xaml::FrameworkElement const& item)
     const auto relay = shell_host::FindRelay();
     if (shell_host::GetMode(relay) != shell_host::Mode::System ||
         (shell_host::TaskbarHost() && shell_host::ReadControl(relay, L"DesktopGlass.StartMaterial.PopupMaterial") > 0))
-        style.CoverOpening(item, GetTickCount64());
+    {
+        const auto now = GetTickCount64();
+        if (style.taskbarMenu && !style.latest && KnownImeMenu(item))
+        {
+            style.SetOpeningBrush(item);
+            style.BeginClearOpening(item, now);
+            style.imePrimed = true;
+        }
+        else style.CoverOpening(item, now);
+        if (IsJumpList(item) && relay)
+            try { style.PrimeSharedJumpInk(item, shell_host::ReadPopupAppearance(relay, true), now); } catch (...) {}
+    }
 }
 
 void AddStyle(xaml::FrameworkElement const& item, Part part, bool usePopupAppearance,
@@ -2228,7 +2682,8 @@ void AddStyle(xaml::FrameworkElement const& item, Part part, bool usePopupAppear
     if (existing != styles.end())
     {
         existing->startPowerMenu |= startPowerMenu;
-        if (!existing->latest && (startPowerMenu || (taskbarMenu && EmptyTaskbarMenu(item)))) PrimeStyle(*existing, item);
+        if (!existing->latest && (startPowerMenu ||
+            (taskbarMenu && (EmptyTaskbarMenu(item) || KnownImeMenu(item))))) PrimeStyle(*existing, item);
         return;
     }
     xaml::DependencyProperty background{nullptr};
@@ -2246,11 +2701,22 @@ void AddStyle(xaml::FrameworkElement const& item, Part part, bool usePopupAppear
 
 }
 
+HWND InputSwitcherWindow() noexcept
+{
+    return FindThreadSwitcher();
+}
+
+void ObserveInputSwitcher(HWND window, xaml::FrameworkElement const& item)
+{
+    switcherPlate.Observe(window, item);
+}
+
 bool Relevant(Host host, std::wstring_view name, std::wstring_view type)
 {
     return (host == Host::SystemPanels && IsQuickTileReadyCandidate(name, type)) ||
         Locate(host, name, type) != Part::None ||
         ((host == Host::Taskbar || host == Host::Start) && type.ends_with(L".MenuFlyoutItem")) ||
+        (host == Host::Taskbar && (type.ends_with(L".MenuFlyoutSubItem") || type.ends_with(L".ToggleMenuFlyoutItem"))) ||
         (host == Host::SystemPanels && (name == L"L2Frame" || name == quickDetailTemplateBodyName ||
             name == radioHeaderName || type == wifiListType));
 }
@@ -2306,19 +2772,26 @@ void Observe(Host host, xaml::FrameworkElement const& item, bool early)
         AddStyle(item, Part::Menu, true, false, true);
         return;
     }
-    if (host == Host::Taskbar && std::wstring_view(kind).ends_with(L".MenuFlyoutItem"))
+    if (host == Host::Taskbar && item.try_as<panes::MenuFlyoutItemBase>())
     {
-        if (!TaskbarSettingsEntry(item.try_as<panes::MenuFlyoutItem>())) return;
+        const bool settings = TaskbarSettingsEntry(item.try_as<panes::MenuFlyoutItem>());
+        const auto branch = item.try_as<panes::MenuFlyoutSubItem>();
+        const bool imeEntry = (branch && ImeSubmenuLabel(branch.Text())) || item.try_as<panes::ToggleMenuFlyoutItem>();
+        if (!settings && !imeEntry) return;
+        const auto add = [&](panes::MenuFlyoutPresenter const& presenter) {
+            if ((settings && EmptyTaskbarMenu(presenter)) || (imeEntry && KnownImeMenu(presenter)))
+                AddStyle(presenter, Part::Menu, true, true);
+        };
         if (auto owner = panes::ItemsControl::ItemsControlFromItemContainer(item).try_as<panes::MenuFlyoutPresenter>())
         {
-            if (EmptyTaskbarMenu(owner)) AddStyle(owner, Part::Menu, true, true);
+            add(owner);
             return;
         }
         auto parent = media::VisualTreeHelper::GetParent(item);
         for (unsigned depth = 0; parent && depth < 10; ++depth, parent = media::VisualTreeHelper::GetParent(parent))
             if (auto presenter = parent.try_as<panes::MenuFlyoutPresenter>())
             {
-                if (EmptyTaskbarMenu(presenter)) AddStyle(presenter, Part::Menu, true, true);
+                add(presenter);
                 break;
             }
         return;
@@ -2328,7 +2801,9 @@ void Observe(Host host, xaml::FrameworkElement const& item, bool early)
     if (part == Part::JumpText)
     {
         if (std::none_of(jumpTextRoots.begin(), jumpTextRoots.end(), [&](auto const& entry) { return entry.get() == item; }))
+        {
             jumpTextRoots.push_back(winrt::make_weak(item));
+        }
         return;
     }
     if (part == Part::Nested && name != L"CalendarHeaderMinimizedOverlay" && name != L"CalendarControlScrollViewer" &&
