@@ -1,50 +1,74 @@
-# DesktopGlass 2.0.2
+# DesktopGlass
 
-DesktopGlass 是 Windows 11 x64 的托盘应用，为支持的系统菜单和面板提供液态玻璃材质，保留 Windows 原生交互。2.0 重点改善任务栏空白处右键、日历／通知和快速设置的材质呈现；Wi-Fi、蓝牙及本轮实测的其他快速设置详情页通过了视觉复测。
+DesktopGlass 为 Windows 11 的任务栏、菜单与系统面板换上实时玻璃材质。玻璃会随桌面背景变化，可调整颜色、模糊、边缘透明度和折射。菜单仍由 Windows 打开，原生按钮和操作方式不变。
 
-## 下载与运行
+## 支持哪些窗口
 
-从 [DesktopGlass 2.0.2 发布页](https://github.com/Yichen-Qian/DesktopGlass/releases/tag/v2.0.2) 任选一种：
+| 窗口 | 玻璃覆盖 |
+| --- | --- |
+| 任务栏和隐藏托盘 | 任务栏本体、隐藏图标弹窗 |
+| 开始菜单和搜索 | 开始菜单本体、展开的应用文件夹、开始菜单电源菜单、Windows 搜索面板 |
+| 任务栏右键菜单 | 任务栏空白处的右键菜单、应用图标右键打开的跳转列表 |
+| 日历和通知 | 点击任务栏日期／时间打开的日历、通知面板 |
+| 快速设置 | 主面板，以及 Wi-Fi、蓝牙、声音输出等已适配的详情页 |
+| 输入法 | 「拼」左键打开的输入法选择器、「中／英」右键菜单及其子菜单，随 2.0.4 加入，尚未发布 |
 
-- **Windows 安装包（MSI）**：安装到当前账户的 `%LOCALAPPDATA%\Programs\DesktopGlass`，可从开始菜单启动或从系统设置卸载。升级前请先退出正在运行的 DesktopGlass。
-- **免安装版（ZIP）**：解压到可写文件夹，双击 `DesktopGlass.exe`。
+目前 GitHub 最新发布为 **2.0.3**。已在 Windows 11 x64（22631）验证；其他系统版本、第三方美化工具和系统更新可能影响部分窗口，不承诺覆盖所有系统弹层或小组件。
 
-两种包都内嵌 .NET 桌面运行时及原生组件。首次运行会在程序旁写出 `Material` 文件夹。卸载或删除程序不清空个人设置。
+### 效果展示
 
-已在 Windows 11 x64（22631）上验证。其他 Windows 构建、ARM64、第三方外观工具与安全策略的兼容性尚未全面验证；不承诺覆盖所有系统菜单和小组件。
+![开始菜单和应用文件夹的实时玻璃；桌面文字、头像和图标已打码](docs/screenshots/desktop-glass.png)
 
-外观设置存放在 `%LOCALAPPDATA%\DesktopGlass\settings.json`。如需迁移，请先退出两台电脑上的 DesktopGlass 再复制该文件。开机启动可在应用设置里启用。
+![桌面外观设置：玻璃材质、边缘透明度、折射、颜色与模糊](docs/screenshots/desktop-settings.png)
 
-## 构建
+## 构建与运行
 
-需要 .NET 8 SDK、Visual Studio 2022 的 x64 C++ 构建工具和 Windows SDK。
+从 [Releases](https://github.com/Yichen-Qian/DesktopGlass/releases) 下载 MSI 或免安装 ZIP。ZIP 解压到可写目录，保留应用与其随附 DLL，双击 `DesktopGlass.exe`。首次运行会生成 `Material` 目录，发行包不需要另装 .NET。
+
+自行构建需 Windows 11 x64、PowerShell 7、.NET 8 SDK、Visual Studio 2022 的 x64 C++ 工具和 Windows SDK。在仓库根目录执行：
 
 ```powershell
+dotnet run --project .\Tests\DesktopGlass.Tests.csproj -c Release
 pwsh -File .\Native\Build-DesktopGlass.ps1 -OutputDirectory .\artifacts\release -Verify
 ```
 
-`-Verify` 同时编译并运行原生材质测试。`Native` 包含运行时代码、应用图标、清单和构建脚本。输出目录必须是新的或空的。
-
-使用 [WiX 4.0.6](https://www.nuget.org/packages/wix/4.0.6) 打包 MSI 和 ZIP：
+`-Verify` 编译并运行原生材质回归。输出目录必须是新目录或空目录。生成 MSI 与 ZIP：
 
 ```powershell
 dotnet tool install wix --version 4.0.6 --tool-path .\artifacts\package-tools
 pwsh -File .\Packaging\Package-DesktopGlass.ps1 -DesktopGlassExe .\artifacts\release\DesktopGlass.exe -OutputDirectory .\artifacts\packages -Wix .\artifacts\package-tools\wix.exe
 ```
 
-## 2.0.2 的改动
+产品源码在 `Native/`，独立回归在 `Tests/`，架构见 [ARCHITECTURE.md](ARCHITECTURE.md)。
 
-- 快速设置补齐磁贴、返回按钮、音量两键和 Wi-Fi／蓝牙列表的玻璃样式与流光，保留原生交互。
-- 拆分控件定位、前景色和流光逻辑，移除运行时临时诊断探针。
-- MSI 与 ZIP 同时附带任务栏 GPU 渲染组件，GPU 不可用时仍可回退。
+## 版本改动
 
-## 2.0.1 改动
+### 2.0.4（尚未发布）
 
-保留 2.0 的玻璃样式及交互。采集帧改用有上限的复用缓冲区，移除为验收临时加入的采集入口和文件探针，不改变正式版的渲染算法。
+- 缩短开始菜单、搜索加载态和日历首开时原生底色露出的时间。
+- 任务栏图标右键菜单先沿用任务栏字色，再按菜单实际背景校准；修正打开输入法菜单时其他面板的材质闪烁。
+- 「拼」和「中／英」菜单接入玻璃材质；整理输入法开合与列表底板逻辑，移除临时诊断。
 
-## 代码入口
+### 2.0.3
 
-- `Program.cs` 启动托盘程序，`TrayApp.cs` 管理配置、设置窗口和退出。
-- `ShellEffects.cs` 调度任务栏及托盘显示层，`StartMaterialSession.cs` 连接系统面板。小组件相关旧实现仍保留在源码中，但尚未接入正常运行路径，属于待完成覆盖项。
-- `GlassOptics.cpp` 为各面板计算折射与高光。 `NativeMaterial.cs` 校验和部署一份共享原生组件，`MaterialProtocol.json` 提供 C# 和 C++ 共用的协议版本与面板圆角。
-- 回归测试位于 `Tests`，不会随正式程序运行。架构和测试指令见 [ARCHITECTURE.md](ARCHITECTURE.md)。
+- 细化快速设置的玻璃、随背景变化的字色和图标颜色，以及磁贴与详情列表的流光选中边框。
+- 补齐音量栏和详情页的样式处理，保留系统原生交互。
+
+### 2.0.2
+
+- 改善快速设置磁贴、返回按钮、音量按钮及 Wi-Fi／蓝牙列表的玻璃和流光。
+- 发行包加入任务栏 GPU 渲染组件，不可用时保留原有回退。
+
+### 2.0.1
+
+- 复用有大小上限的背景帧缓冲，减少采集分配。
+- 移除为验收临时加入的采集入口和文件探针，保留既有玻璃样式。
+
+### 2.0.0
+
+- 扩展到任务栏右键、日历／通知和快速设置等系统弹层，改进原生底色的处理。
+- 开始提供 Windows MSI 和免安装 ZIP 两种发行包。
+
+### 1.0
+
+- 首次整理共用液态玻璃材质与光学效果，为任务栏、开始菜单及应用文件夹、隐藏托盘等主要区域提供可独立调节的外观。
