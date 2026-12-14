@@ -7,6 +7,11 @@ using System.IO.MemoryMappedFiles;
 using System.Runtime.InteropServices;
 using DesktopGlass;
 
+CheckPanelPreviewPolicy();
+CheckIndependentPanelWork();
+CheckRendererBoundaries();
+CheckSplitPreviewPolicy();
+CheckSplitRimHandoff();
 CheckIdleTaskbarDeadline();
 CheckPanelSampling();
 CheckWidgetCaptureGeneration();
@@ -16,6 +21,12 @@ CheckBackdropFrameOwnership();
 CheckTargetMap();
 CheckLuminance();
 CheckSharedCaptureLuminance();
+CheckCellMedian();
+CheckGlintReuse();
+CheckTrayLifecycle();
+CheckTaskbarControlLayer();
+CheckRimReuse();
+CheckRimBuffers();
 Console.WriteLine("Panel observation, widget capture generation, component isolation, protocol revision, frame publication, target map and luminance: OK");
 
 if (args.Contains("--benchmark"))
@@ -27,6 +38,172 @@ if (args.Contains("--benchmark"))
         Measure("copy", size, () => SampleWithCopy(image));
         Measure("direct", size, () => BackdropCapture.MeasureLuminance(image));
     }
+}
+
+static void CheckPanelPreviewPolicy()
+{
+    var p = Preferences.Default;
+    Require(p.PanelPreviewRate == 0 && p.TaskbarPreviewRate == 0);
+    var box = new Rectangle(900, 1000, 803, 908);
+    var display = new Rectangle(0, 0, 3840, 2160);
+    var app = p.Start;
+    var start = new ShellWindow(new IntPtr(1), Surface.Start, box, 1.25f, "StartMenuExperienceHost");
+    var search = start with { Host = "SearchHost" };
+    var flyout = start with { Host = "ShellExperienceHost", Surface = Surface.Taskbar };
+    Require(PanelPreviewPolicy.Supports(ShellArea.Start, start, app, display));
+    Require(PanelPreviewPolicy.Supports(ShellArea.Search, search, app, display));
+    Require(PanelPreviewPolicy.Supports(ShellArea.Flyouts, flyout, app, display));
+    Require(!PanelPreviewPolicy.Supports(ShellArea.Start, search, app, display));
+    Require(!PanelPreviewPolicy.Supports(ShellArea.Taskbar, flyout, app, display));
+    Require(!PanelPreviewPolicy.Supports(ShellArea.Flyouts, flyout with { Bounds = display }, app, display));
+    Require(!PanelPreviewPolicy.Supports(ShellArea.Start, start with { Scale = 1f }, app, display));
+    Require(!PanelPreviewPolicy.Supports(ShellArea.Start, start with { Bounds = box with { X = 0 } }, app, display));
+    foreach (var blur in new[] {0, 1, 3, 15, 30})
+    foreach (var strength in new[] {0, 1, 40, 80, 100})
+    {
+        var adjusted = app with { Blur = blur, Refraction = strength, Tint = unchecked((int)0xff123456) };
+        if (!PanelPreviewPolicy.Supports(ShellArea.Start, start, adjusted, display) ||
+            !PanelPreviewPolicy.Supports(ShellArea.Search, search, adjusted, display) ||
+            !PanelPreviewPolicy.Supports(ShellArea.Flyouts, flyout, adjusted, display))
+            throw new InvalidOperationException($"A valid glass profile fell back: blur={blur}, strength={strength}");
+    }
+    Require(!PanelPreviewPolicy.Supports(ShellArea.Start, start, app with { Material = Material.Frost }, display));
+    var profile = PanelRenderProfile.From(app with
+        { Transparency = 0, Blur = 30, Refraction = 20, Tint = unchecked((int)0xff123456) });
+    Require(unchecked((ulong)profile.Word) == 0xff1234560006429eUL);
+    var token = Guid.NewGuid().ToString("N");
+    using (var writer = new PanelRenderChannel(token, profile))
+    using (var map = System.IO.MemoryMappedFiles.MemoryMappedFile.OpenExisting(
+        PanelRenderChannel.Name(token), System.IO.MemoryMappedFiles.MemoryMappedFileRights.Read))
+    using (var reader = map.CreateViewAccessor(0, sizeof(long), System.IO.MemoryMappedFiles.MemoryMappedFileAccess.Read))
+    {
+        Require(reader.ReadInt64(0) == profile.Word);
+        writer.Publish(default);
+        Require(reader.ReadInt64(0) == 0);
+        writer.Publish(profile);
+        Require(reader.ReadInt64(0) == profile.Word);
+    }
+    var peer = flyout with { Bounds = new Rectangle(900, 450, 803, 535) };
+    Require(PanelPreviewPolicy.PairAllowed(flyout.Bounds, peer.Bounds));
+    Require(!PanelPreviewPolicy.PairAllowed(flyout.Bounds, flyout.Bounds));
+    Require(!PanelPreviewPolicy.PairAllowed(flyout.Bounds, peer.Bounds with { Y = 465 }));
+    var gate = new PanelPreviewPolicy.VisibilityGate();
+    Require(!gate.Update(start, 100, 60, true));
+    Require(!gate.Update(start, 549, 60, true));
+    Require(gate.Update(start, 550, 60, true));
+    Require(!gate.Update(start, 551, 60, false));
+    Require(!gate.Update(start, 552, 60, true));
+    Require(!gate.Update(search, 1100, 60, true));
+    Require(!gate.Update(search, 1150, 0, true));
+    var dir = Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString("N"));
+    var path = Path.Combine(dir, "settings.json");
+    try
+    {
+        PreferencesStore.Save(path, p with { PanelPreviewRate = -1, TaskbarPreviewRate = 60 });
+        Require(PreferencesStore.Load(path) is { PanelPreviewRate: -1, TaskbarPreviewRate: 60 });
+        PreferencesStore.Save(path, p with { PanelPreviewRate = 999, TaskbarPreviewRate = 120 });
+        Require(PreferencesStore.Load(path) is { PanelPreviewRate: 0, TaskbarPreviewRate: 120 });
+    }
+    finally
+    {
+        if (File.Exists(path)) File.Delete(path);
+        if (Directory.Exists(dir)) Directory.Delete(dir);
+    }
+    Console.WriteLine("Panel opt-in, supported hosts, stable opening, fallback and independent persistence: OK");
+}
+
+static void CheckRendererBoundaries()
+{
+    var taskbar = new Rectangle(0, 2100, 3840, 60);
+    Require(TaskbarCapturePolicy.CanShare(taskbar, []));
+    Require(TaskbarCapturePolicy.CanShare(taskbar, [new Rectangle(3300, 1850, 350, 210)]));
+    Require(TaskbarCapturePolicy.CanShare(taskbar, [new Rectangle(3300, 1850, 350, 211)]));
+    Require(!TaskbarCapturePolicy.CanShare(taskbar, [new Rectangle(3300, 2130, 200, 20)]));
+    Require(!TaskbarCapturePolicy.CanShare(taskbar, [Rectangle.Empty])); // Unknown visible obstruction.
+
+    var w = new ShellWindow((IntPtr)4, Surface.Start, new Rectangle(250, 150, 700, 800), 1.25f, "SearchHost");
+    var schedule = new PanelWorkSchedule();
+    schedule.Observe(w);
+    var both = PanelSamplePurpose.Backdrop | PanelSamplePurpose.Ink;
+    var first = schedule.SampleDue(1000, both) ?? throw new Exception("Both samples due");
+    Require(first.Purpose == both);
+    schedule.SampleStarted(1000, first.Purpose);
+    schedule.SampleFailed(first, 1000, PanelSamplePurpose.Ink);
+    Require(schedule.SampleDue(1125, both)?.Purpose == PanelSamplePurpose.Backdrop);
+    schedule.SampleFailed(first, 1125, PanelSamplePurpose.Backdrop);
+    Require(schedule.SampleDue(1375, both)?.Purpose == PanelSamplePurpose.Ink);
+    Require(schedule.SampleDue(1375, PanelSamplePurpose.Backdrop) is null);
+    Require(schedule.SampleDue(1500, PanelSamplePurpose.Ink)?.Purpose == PanelSamplePurpose.Ink);
+    Console.WriteLine("Tray is gated by real capture overlap; backdrop and ink have separate failure clocks: OK");
+}
+
+static void CheckIndependentPanelWork()
+{
+    var state = new PanelWorkSchedule();
+    var win = new ShellWindow(new IntPtr(4), Surface.Start, new Rectangle(240, 150, 600, 800), 1.25f, "SearchHost");
+    state.Observe(win);
+    Require(state.CanDiscover(1000));
+    state.DiscoveryStarted(1000);
+    var first = state.SampleDue(1000) ?? throw new Exception("First sample should be ready");
+    state.SampleStarted(1000);
+    state.SampleFailed(first, 1000);
+    Require(state.CanDiscover(1125)); // Optional capture failure cannot postpone discovery.
+    Require(state.SampleDue(1125) is null);
+    state.Observe(null);
+    state.Observe(win);
+    Require(!state.Accept(first)); // Same handle after a close is still a new opening.
+    var second = state.SampleDue(1125) ?? throw new Exception("New opening cannot inherit old backoff");
+    Require(state.Accept(second));
+    state.SampleFailed(first, 1125); // Late failed work from an old opening must not poison the new one.
+    Require(state.SampleDue(1125) == second);
+    state.Reset();
+    Require(!state.Accept(second) && state.CanDiscover(0) && state.SampleDue(10000) is null);
+}
+
+static void CheckSplitPreviewPolicy()
+{
+    Require(Preferences.Default.TaskbarPreviewRate == 0);
+    foreach (var fps in new[] { -1, 0, 30, 60, 90, 120, 165 })
+        Require(SplitTaskbarPreview.ValidateRate(fps) == fps);
+    Require(SplitTaskbarPreview.ValidateRate(999) == 0);
+    Require(SplitTaskbarPreview.ValidateRate(-6) == 0);
+    var target = new ShellWindow(new IntPtr(1), Surface.Taskbar, new Rectangle(0, 2100, 3840, 60), 1.25f, "explorer");
+    var optics = Preferences.Default.Taskbar;
+    Require(SplitTaskbarPreview.Supported(target, optics));
+    Require(!SplitTaskbarPreview.Supported(target with { Surface = Surface.Start }, optics));
+    Require(!SplitTaskbarPreview.Supported(target with { Scale = 1f }, optics));
+    foreach (var blur in new[] { 0, 1, 7, 15, 30 })
+    foreach (var refraction in new[] { 0, 20, 80, 100 })
+    foreach (var transparency in new[] { 0, 24, 76, 100 })
+    {
+        var edited = optics with { Blur = blur, Refraction = refraction, Transparency = transparency,
+            Tint = unchecked((int)0xff123456), TextTone = TextTone.Dark, BodyOpacity = 65 };
+        if (!SplitTaskbarPreview.Supported(target, edited))
+            throw new InvalidOperationException($"Taskbar slider accidentally changed renderer: {edited}");
+    }
+    Require(!SplitTaskbarPreview.Supported(target, optics with { Material = Material.Frost }));
+    var calendar = target with { Host = "ShellExperienceHost", Bounds = new Rectangle(3405, 1550, 420, 595) };
+    Require(calendar.Surface == target.Surface);
+    var barArgs = SplitTaskbarPreview.LaunchArguments(SplitTargetKind.Taskbar, 41, "token", target, -1, 0, null);
+    var calendarArgs = SplitTaskbarPreview.LaunchArguments(SplitTargetKind.Panel, 41, "token", calendar, -1, 44,
+        new Rectangle(3405, 10, 420, 1525));
+    Require(barArgs.Count == 4 && barArgs[3] == "display");
+    Require(calendarArgs.Count == 13 && calendarArgs[4] == "3405" && calendarArgs[8] == "44" && calendarArgs[12] == "1535");
+    var dir = Path.Combine(Path.GetTempPath(), "DesktopGlass.SplitPreview.Tests." + Guid.NewGuid().ToString("N"));
+    var file = Path.Combine(dir, "preview.json");
+    try
+    {
+        PreferencesStore.Save(file, Preferences.Default with { TaskbarPreviewRate = 120 });
+        Require(PreferencesStore.Load(file).TaskbarPreviewRate == 120);
+        PreferencesStore.Save(file, Preferences.Default with { TaskbarPreviewRate = 999 });
+        Require(PreferencesStore.Load(file).TaskbarPreviewRate == 0);
+    }
+    finally
+    {
+        File.Delete(file);
+        if (Directory.Exists(dir)) Directory.Delete(dir);
+    }
+    Console.WriteLine("Taskbar preview defaults, rate persistence and geometry fallback: OK");
 }
 
 static void CheckIdleTaskbarDeadline()
@@ -261,6 +438,207 @@ static void CheckTargetMap()
     Require(NativeTargetMap.Read(view).Controls.Length == 0);
 }
 
+static void CheckCellMedian()
+{
+    // Every relative order and all two-valued cells, including ties.
+    float[] cell = [0, 1, 2, 3, 4, 5, 6, 7, 8];
+    void Permute(int start)
+    {
+        if (start == cell.Length)
+        {
+            Require(BackdropCapture.MedianOfNine(cell) == 4);
+            return;
+        }
+        for (var i = start; i < cell.Length; i++)
+        {
+            (cell[start], cell[i]) = (cell[i], cell[start]);
+            Permute(start + 1);
+            (cell[start], cell[i]) = (cell[i], cell[start]);
+        }
+    }
+    Permute(0);
+    for (var mask = 0; mask < 512; mask++)
+    {
+        for (var i = 0; i < cell.Length; i++) cell[i] = (mask >> i) & 1;
+        Require(BackdropCapture.MedianOfNine(cell) == cell.Order().ElementAt(4));
+    }
+    Console.WriteLine("Median of nine: 362880 permutations and 512 binary cells OK");
+}
+
+static void CheckGlintReuse()
+{
+    var layer = new GlassPainter.ControlGlints();
+    var window = new ShellWindow(1, Surface.Taskbar, new(-300, 50, 160, 60), 1, "test");
+    var button = new ShellControl(new(-300, 55, 40, 40), "button");
+    Require(layer.Prepare(window, [button], new(10, 20)) == new Rectangle(0, 3, 42, 44));
+    Require(layer.Prepare(window, [button], new(61, 20)).IsEmpty);
+    Require(!layer.Prepare(window with { Scale = 1.25f }, [button], new(61, 20)).IsEmpty);
+    Require(layer.Prepare(window, [], new(10, 20)).IsEmpty);
+    using var image = new Bitmap(160, 60, PixelFormat.Format32bppPArgb);
+    using (var graphics = Graphics.FromImage(image))
+        layer.Paint(graphics, DesktopGlass.Appearance.Preset(Surface.Taskbar, Material.Clear));
+    for (var y = 0; y < image.Height; y++)
+    for (var x = 0; x < image.Width; x++) Require(image.GetPixel(x, y).A == 0);
+    Console.WriteLine("Glint clipping, reach, scale and clearing OK");
+}
+
+static void CheckTrayLifecycle()
+{
+    // Test a real layered HWND away from the desktop. Do not send shell input.
+    [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr hwnd);
+    [DllImport("user32.dll", EntryPoint="GetWindowLongW")] static extern int Style(IntPtr hwnd,int index);
+    const int required = 0x20 | 0x08000000 | 0x80000;
+    var bounds = new Rectangle(-6000, -6000, 293, 143);
+    var tray = new ShellWindow(IntPtr.Zero, Surface.Tray, bounds, 1.25f, "test");
+    var skin = Preferences.Default.Tray;
+    var controls = new ShellControl[] {
+        new(new(bounds.X+8,bounds.Y+6,48,48),"icon"),
+        new(new(bounds.X+58,bounds.Y+6,48,48),"icon"),
+        new(new(bounds.Right-48,bounds.Bottom-48,48,48),"icon")
+    };
+    using var layer = new GlassLayer();
+    Require((Style(layer.Handle,-20) & required)==required);
+    var flags = System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic;
+    var frameField=typeof(GlassLayer).GetField("frame",flags)!;
+    var areaField=typeof(GlassLayer).GetField("area",flags)!;
+    var blankVisible=0;
+    var visible=0;
+    var hashes=new List<string>();
+    void Step(Point pointer,ShellControl[] targets,bool lit,bool dirty=false)
+    {
+        var mouse=new Point(bounds.X+pointer.X,bounds.Y+pointer.Y);
+        if (layer.Paint(tray,targets,skin,mouse,dirty)) layer.RaiseAbove(tray.Handle);
+        var shown=IsWindowVisible(layer.Handle);
+        if(lit) {Require(shown);visible++;}
+        else if(shown)blankVisible++;
+        var img=(Bitmap?)frameField.GetValue(layer);
+        var rect=(Rectangle)areaField.GetValue(layer)!;
+        var pixels=new int[bounds.Width*bounds.Height];
+        if (img is not null)
+            for(int y=0;y<img.Height;y++)for(int x=0;x<img.Width;x++)
+                pixels[(rect.Top-bounds.Top+y)*bounds.Width+rect.Left-bounds.Left+x]=img.GetPixel(x,y).ToArgb();
+        Require(pixels.Any(pixel=>pixel!=0)==lit);
+        hashes.Add(Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(MemoryMarshal.AsBytes(pixels.AsSpan()))));
+    }
+    Step(new(-2907,201),[],false,true);
+    Step(new(-2907,201),controls,false,true);
+    Step(new(164,88),controls,false);
+    Step(new(31,35),controls,true);
+    Step(new(31,35),controls,true);
+    Step(new(55,21),controls,true);
+    Step(new(288,130),controls,true);
+    Step(new(288,130),[],false,true);
+    Step(new(288,130),controls,true,true);
+    Step(new(-19,30),controls,false);
+    Step(new(-2907,201),controls,false);
+    Step(new(31,35),controls,true);
+    Require(hashes[3]==hashes[4] && hashes[3]==hashes[11] && hashes[6]==hashes[8]);
+    Console.WriteLine($"Tray blank visible={blankVisible}/6, glint={visible}/6, pixel hash={Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.ASCII.GetBytes(string.Concat(hashes))))}");
+    Require(blankVisible==0 && visible==6);
+}
+
+
+static void CheckTaskbarControlLayer()
+{
+    using var layer = new GlassLayer();
+    var bounds = new Rectangle(-5000, -5000, 160, 60);
+    var w = new ShellWindow(IntPtr.Zero, Surface.Taskbar, bounds, 1, "test");
+    var c = new ShellControl(new Rectangle(-4980, -4995, 35, 40), "Button");
+    var skin = Preferences.Default.Taskbar;
+    Require(!layer.PaintControlOnly(w, [], skin, bounds.Location, true));
+    Require(layer.PaintControlOnly(w, [c], skin, new(-4965, -4992), true));
+    Require(layer.CountRenderedSamples() > 0);
+    Require(!layer.PaintControlOnly(w, [c], skin, new(-4850, -4950), false));
+    Require(layer.CountRenderedSamples() == 0);
+    Console.WriteLine("Taskbar control-only glint paints and clears independently: OK");
+}
+
+static void CheckRimReuse()
+{
+    var window = new ShellWindow(1, Surface.Taskbar, new(-1920, 1020, 1920, 60), 1.25f, "test");
+    var appearance = Preferences.Default.Taskbar;
+    var region = new Rectangle(-1920, 980, 1920, 100);
+    Bitmap Capture() => new(region.Width, region.Height, PixelFormat.Format32bppRgb);
+    GlassPainter.RimFrame Frame() => new(new Bitmap(1920, 60), new RimBuffers.Buffer(region.Size), region, window, appearance);
+    using var previous = Frame();
+    using var next = Capture();
+    Require(previous.Matches(window, appearance, next, region));
+    var same = GlassPainter.BuildRimFrame(window, appearance, new RimBuffers.Buffer(region.Size), region, previous);
+    Require(same.Unchanged && same.Frame is null);
+    Require(!previous.Matches(window with { Scale = 1 }, appearance, next, region));
+    Require(!previous.Matches(window with { Handle = 2 }, appearance, next, region));
+    Require(!previous.Matches(window, appearance with { Blur = 2 }, next, region));
+    Require(!previous.Matches(window, appearance, next, region with { X = 1 }));
+    using var resized = new Bitmap(80, 60, PixelFormat.Format32bppRgb);
+    Require(!previous.Matches(window, appearance, resized, region));
+    foreach (var p in new[] { new Point(0, 0), new Point(721, 35), new Point(1919, 99) })
+    {
+        using var changed = Capture();
+        changed.SetPixel(p.X, p.Y, Color.FromArgb(0, 0, 1));
+        Require(!previous.Matches(window, appearance, changed, region));
+    }
+
+    // A window can go away while a detached capture compares an older frame.
+    for (var i = 0; i < 64; i++)
+    {
+        using var old = Frame();
+        var reading = Task.Run(() => old.Matches(window, appearance, next, region));
+        if (i % 2 == 0) Thread.Yield();
+        old.Dispose();
+        reading.GetAwaiter().GetResult();
+        Require(!old.Matches(window, appearance, next, region));
+    }
+    Console.WriteLine("Rim reuse: duplicate, one-byte changes, geometry, appearance, disposal OK");
+}
+
+static void CheckRimBuffers()
+{
+    var size = new Size(360, 80);
+    using var pool = new RimBuffers();
+    var w = new ShellWindow(1, Surface.Taskbar, new Rectangle(0, 40, 360, 40), 1f, "fixture");
+    var bounds = new Rectangle(Point.Empty, size);
+    var prefs = Preferences.Default.Taskbar;
+    var a = pool.Take(size)!;
+    using var frame = new GlassPainter.RimFrame(new Bitmap(360, 40), a, bounds, w, prefs);
+    var b = pool.Take(size)!;
+    Require(a != b && a.Image != b.Image);
+    var duplicate = GlassPainter.BuildRimFrame(w, prefs, b, bounds, frame);
+    Require(duplicate.Unchanged && duplicate.Frame == null);
+    var spare = pool.Take(size)!;
+    Require(spare == b);
+    spare.Image.SetPixel(41, 22, Color.AliceBlue);
+    Require(!frame.Matches(w, prefs, spare.Image, bounds));
+    Require(a.Image.GetPixel(41, 22).ToArgb() != Color.AliceBlue.ToArgb());
+    frame.Dispose();
+    frame.Dispose();
+    Require(pool.Take(size) == a);
+    spare.Recycle();
+    a.Recycle();
+    Require(Disposed(a));
+    var changed = pool.Take(new Size(340, 80))!;
+    Require(Disposed(spare) && changed.Image.Width == 340);
+    changed.Recycle();
+    pool.Dispose();
+    Require(Disposed(changed) && pool.Take(size) is null);
+
+    for (int i = 0; i < 128; i++)
+    {
+        using var transient = new RimBuffers();
+        var buffers = Enumerable.Range(0, 3).Select(_ => transient.Take(size)!).ToArray();
+        Parallel.Invoke(transient.Dispose, buffers[0].Recycle, buffers[1].Recycle, buffers[2].Recycle);
+        Require(buffers.All(Disposed));
+    }
+    Console.WriteLine("Rim buffers: ownership, duplicate, size changes, detached return and teardown OK");
+
+    static bool Disposed(RimBuffers.Buffer item)
+    {
+        try { _ = item.Image.Width; return false; }
+        catch (ArgumentException) { return true; }
+        catch (ObjectDisposedException) { return true; }
+    }
+}
+
+
 static void CheckLuminance()
 {
     using var image = MakeSample(new(319, 247));
@@ -331,6 +709,35 @@ static void Measure(string name, Size size, Func<float> sample)
 static void Require(bool condition)
 {
     if (!condition) throw new InvalidOperationException("DesktopGlass regression check failed.");
+}
+
+static void CheckSplitRimHandoff()
+{
+    const long start = 1000;
+    var handoff = new SplitRimHandoff();
+    Require(!handoff.OwnsRim && !handoff.IsStopping && !handoff.CanYieldLegacy);
+    handoff.Begin(start);
+    Require(handoff.CanYieldLegacy && !handoff.OwnsRim);
+    Require(!handoff.Expired(5499) && handoff.Expired(5500));
+    handoff.BeginStop(5500);
+    Require(!handoff.OwnsRim && handoff.IsStopping && !handoff.CanYieldLegacy);
+    Require(!handoff.Expired(6199) && handoff.Expired(6200));
+    Require(handoff.RetryAfterExit(6201) == 6551);
+
+    handoff.Reset();
+    handoff.Begin(start);
+    handoff.BeginHandoff(5000);
+    Require(handoff.OwnsRim && !handoff.IsStopping && !handoff.CanYieldLegacy);
+    Require(!handoff.Expired(9499) && handoff.Expired(9500));
+    handoff.ObserveReady();
+    Require(!handoff.Expired(100000));
+    Require(handoff.RetryAfterExit(100000) == 102500);
+    handoff.BeginStop(100001);
+    Require(handoff.OwnsRim && handoff.IsStopping);
+    Require(!handoff.Expired(100700) && handoff.Expired(100701));
+    handoff.Reset();
+    Require(!handoff.OwnsRim && !handoff.IsStopping && !handoff.CanYieldLegacy);
+    Console.WriteLine("Split rim handoff: fallback ownership, ready, stop and retry deadlines OK");
 }
 
 internal static class BaselineTransfer

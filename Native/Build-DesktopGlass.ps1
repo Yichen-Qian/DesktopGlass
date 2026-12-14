@@ -47,6 +47,21 @@ $build = Join-Path $stage.FullName 'native'
 # cannot include the builder's profile or checkout path.
 Copy-Item -LiteralPath $source -Destination (Join-Path $build 'MaterialSource') -Recurse
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'TaskbarGpu') -Destination (Join-Path $build 'TaskbarGpu') -Recurse
+$splitSource = Join-Path $PSScriptRoot 'TaskbarSplit'
+$splitStage = [IO.Directory]::CreateDirectory((Join-Path $build 'TaskbarSplit'))
+foreach ($name in 'LiveRim.cpp','TaskbarSourceMask.h','RatePolicy.h','PanelAppearance.h','PanelRim.h','Hybrid.hlsl','PanelOptics.hlsl') {
+    Copy-Item -LiteralPath (Join-Path $splitSource $name) -Destination $splitStage.FullName
+}
+$splitExe = Join-Path $splitStage.FullName 'DesktopGlass.SplitRim.exe'
+Push-Location -LiteralPath $splitStage.FullName
+try {
+    & cl.exe /nologo /std:c++20 /utf-8 /EHsc /O2 /MT /DNOMINMAX LiveRim.cpp user32.lib gdi32.lib dxgi.lib d3d11.lib d3dcompiler.lib dcomp.lib dwmapi.lib /link /OUT:DesktopGlass.SplitRim.exe /Brepro
+    if ($LASTEXITCODE -ne 0 -or !(Test-Path -LiteralPath $splitExe -PathType Leaf)) { throw 'Split rim build failed.' }
+    if ($Verify) {
+        & $splitExe --self-test
+        if ($LASTEXITCODE -ne 0) { throw 'Split rim schedule test failed.' }
+    }
+} finally { Pop-Location }
 @"
 #define DG_PROTOCOL_REVISION $protocolRevision
 #define DG_COMPONENT_REVISION $componentRevision
@@ -105,6 +120,11 @@ if (!(Test-Path -LiteralPath (Join-Path $release 'DesktopGlass.exe') -PathType L
     throw "Missing published executable in $stage."
 }
 Copy-Item -LiteralPath $gpu -Destination $release
+$splitPayload = [IO.Directory]::CreateDirectory((Join-Path $release 'TaskbarSplit'))
+Copy-Item -LiteralPath $splitExe -Destination $splitPayload.FullName
+foreach ($name in 'Hybrid.hlsl','PanelOptics.hlsl') {
+    Copy-Item -LiteralPath (Join-Path $splitStage.FullName $name) -Destination $splitPayload.FullName
+}
 if (Test-Path -LiteralPath $output) { [IO.Directory]::Delete($output) } # Empty directories only.
 [IO.Directory]::Move($release, $output)
 $temporary = Get-Item -LiteralPath $stage.FullName -Force

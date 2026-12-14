@@ -9,7 +9,10 @@ struct Surface
 {
     winrt::weak_ref<winrt::Windows::UI::Xaml::Controls::WebView> view;
 
-    void Apply(bool enabled, bool lightText, int blur, int tint, int pointerX, int pointerY);
+    winrt::Windows::UI::Xaml::Controls::WebView::DOMContentLoaded_revoker documentLoaded;
+
+    void Apply(bool enabled, bool lightText, int blur, int tint, int pointerX, int pointerY,
+        bool newDocument = false);
 
 private:
     winrt::Windows::Foundation::IAsyncOperation<winrt::hstring> update{nullptr};

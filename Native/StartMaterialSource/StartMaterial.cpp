@@ -335,12 +335,6 @@ struct Property
         if (!PanelBounds(border, relay, bounds, scale)) return;
         POINT pointer{};
         GetCursorPos(&pointer);
-        const auto testPointer = ReadControl(relay, L"DesktopGlass.StartMaterial.TestPointer");
-        if (testPointer == 1 || testPointer == 2)
-        {
-            const auto width = bounds.right - bounds.left;
-            pointer = {bounds.left + (testPointer == 1 ? width / 5 : width * 4 / 5), bounds.top + 3};
-        }
         const auto finish = static_cast<glass_optics::Finish>(static_cast<int>(mode) - static_cast<int>(Mode::Lens));
         const auto transparency = ReadControl(relay, L"DesktopGlass.StartMaterial.Transparency");
         const auto refraction = ReadControl(relay, L"DesktopGlass.StartMaterial.Refraction");
@@ -350,7 +344,9 @@ struct Property
             refraction ? (std::clamp(refraction, 1, 101) - 1) / 100.f : .8f,
             static_cast<float>(std::clamp(blur, 1, 31) - 1),
             static_cast<unsigned int>(ReadControl(relay, L"DesktopGlass.StartMaterial.Tint")), panelHitFill};
-        ApplyBlur(border, settings.blur, static_cast<float>(border.CornerRadius().TopLeft));
+        const auto separateEdge =
+            ReadControl(relay, L"DesktopGlass.StartMaterial.SeparateBlurEdge") == 1;
+        ApplyBlur(border, settings.blur, static_cast<float>(border.CornerRadius().TopLeft), separateEdge);
         auto image = applied.as<xaml::Media::ImageBrush>();
         if (optics->Render(bounds, scale, static_cast<float>(border.CornerRadius().TopLeft) * scale,
             pointer, finish, settings, source, true) &&
@@ -400,11 +396,11 @@ struct Property
         insetPointer = pointer;
     }
 
-    void ApplyBlur(xaml::FrameworkElement const& control, float amount, float radius)
+    void ApplyBlur(xaml::FrameworkElement const& control, float amount, float radius, bool separateEdge = false)
     {
         if (amount <= 0) { blurLayer.reset(); return; }
         if (!blurLayer) blurLayer = std::make_unique<glass_optics::SurfaceBlur>();
-        blurLayer->Apply(control, static_cast<int>(amount), radius);
+        blurLayer->Apply(control, static_cast<int>(amount), radius, separateEdge);
     }
 };
 
@@ -515,6 +511,13 @@ struct ThreadStyle
         }
     }
 
+    void StyleSearch(HWND relay, Mode current, Tone tone, int x, int y, bool newDocument = false)
+    {
+        searchPage.Apply(SearchPageEnabled(current), tone == Tone::Light,
+            std::clamp(ReadControl(relay, L"DesktopGlass.StartMaterial.Blur") - 1, 0, 30),
+            ReadControl(relay, L"DesktopGlass.StartMaterial.Tint"), x, y, newDocument);
+    }
+
     void PaintSurfaces(HWND relay)
     {
         if (TaskbarHost())
@@ -585,11 +588,8 @@ struct ThreadStyle
                     catch (...) { glint.Hide(); }
             }
             else for (auto& glint : glints) glint.Detach();
-            // The outer XAML plate can be styled before the page is ready.
-            // Keep the existing WebView effects behind the content bounds.
-            searchPage.Apply(Glass(mode), preferredTone == Tone::Light,
-                std::clamp(ReadControl(relay, L"DesktopGlass.StartMaterial.Blur") - 1, 0, 30),
-                ReadControl(relay, L"DesktopGlass.StartMaterial.Tint"), webX, webY);
+            // Only pointer mapping needs panel geometry. Keep the palette across reopen.
+            StyleSearch(relay, mode, preferredTone, webX, webY);
             return;
         }
         for (auto const& property : properties)
@@ -602,9 +602,6 @@ struct ThreadStyle
             if (!PanelBounds(border, relay, bounds, scale)) continue;
             POINT cursor{};
             GetCursorPos(&cursor);
-            if (ReadControl(relay, L"DesktopGlass.StartMaterial.GlintTest"))
-                cursor = {bounds.left + ReadControl(relay, L"DesktopGlass.StartMaterial.GlintX"),
-                    bounds.top + ReadControl(relay, L"DesktopGlass.StartMaterial.GlintY")};
             bool modalOpen = false;
             RECT folderBounds{};
             for (auto& inset : properties)
@@ -828,6 +825,18 @@ struct ThreadStyle
 };
 
 thread_local std::unique_ptr<ThreadStyle> styles;
+
+// This event can precede the first visible tick. Never retain the host or a ThreadStyle.
+void PrimeSearchPage(xaml::Controls::WebView const& web) noexcept
+{
+    try
+    {
+        if (!styles || styles->searchPage.view.get() != web) return;
+        const auto relay = FindRelay();
+        styles->StyleSearch(relay, GetMode(relay), GetTone(relay), -1, -1, true);
+    }
+    catch (...) {} // The visible timer retries when the document is accessible.
+}
 
 void BindTaskbarElement(xaml::FrameworkElement const& control)
 {
@@ -1077,7 +1086,14 @@ struct Site : winrt::implements<Site, IObjectWithSite, IVisualTreeServiceCallbac
             if (!styles) styles = std::make_unique<ThreadStyle>();
             if (searchWeb)
             {
-                if (auto web = control.try_as<xaml::Controls::WebView>()) styles->searchPage.view = winrt::make_weak(web);
+                if (auto web = control.try_as<xaml::Controls::WebView>(); web && web != styles->searchPage.view.get())
+                {
+                    auto& page = styles->searchPage;
+                    page.view = winrt::make_weak(web);
+                    page.documentLoaded = web.DOMContentLoaded(winrt::auto_revoke,
+                        [](auto const& sender, auto const&) noexcept { PrimeSearchPage(sender); });
+                    PrimeSearchPage(web);
+                }
                 return S_OK;
             }
             if (searchPanel)

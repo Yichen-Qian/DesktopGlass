@@ -1631,7 +1631,8 @@ struct Style
                     if (blur > 0)
                     {
                         if (!frost) frost = std::make_unique<glass_optics::SurfaceBlur>();
-                        frost->Apply(item, blur, corner);
+                        frost->Apply(item, blur, corner,
+                            appearance.separateBlurEdge && CalendarOpeningKind(item).has_value());
                     }
                     else frost.reset();
 

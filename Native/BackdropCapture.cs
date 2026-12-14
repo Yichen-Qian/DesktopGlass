@@ -38,24 +38,47 @@ internal static class BackdropCapture
     {
         var pixels = (byte*)data.Scan0 + region.Y * data.Stride + region.X * 4;
         // Average equally sized cells; the median in each cell limits the influence of icons and glyphs.
+        Span<int> offsets = stackalloc int[Columns * 3];
+        for (var x = 0; x < offsets.Length; x++)
+            offsets[x] = ((2 * x + 1) * region.Width / (Columns * 6)) * 4;
+
         var total = 0f;
         Span<float> samples = stackalloc float[9];
         for (var row = 0; row < Rows; row++)
-        for (var column = 0; column < Columns; column++)
         {
-            for (var sampleRow = 0; sampleRow < 3; sampleRow++)
-            for (var sampleColumn = 0; sampleColumn < 3; sampleColumn++)
+            for (var column = 0; column < Columns; column++)
             {
-                var y = (2 * (row * 3 + sampleRow) + 1) * region.Height / (Rows * 6);
-                var x = (2 * (column * 3 + sampleColumn) + 1) * region.Width / (Columns * 6);
-                var offset = y * data.Stride + x * 4;
-                samples[sampleRow * 3 + sampleColumn] = .2126f * Linear[pixels[offset + 2]] +
-                    .7152f * Linear[pixels[offset + 1]] + .0722f * Linear[pixels[offset]];
+                for (var y = 0; y < 3; y++)
+                {
+                    var line = (2 * (row * 3 + y) + 1) * region.Height / (Rows * 6);
+                    var start = pixels + line * data.Stride;
+                    for (var x = 0; x < 3; x++)
+                    {
+                        var pixel = start + offsets[column * 3 + x];
+                        samples[y * 3 + x] = .2126f * Linear[pixel[2]] +
+                            .7152f * Linear[pixel[1]] + .0722f * Linear[pixel[0]];
+                    }
+                }
+                total += MedianOfNine(samples);
             }
-            samples.Sort();
-            total += samples[4];
         }
         return total / (Columns * Rows);
+    }
+
+    // For three sorted triples only the largest low, middle mid and smallest high
+    // can determine the fifth element. All inputs are finite RGB luminances.
+    internal static float MedianOfNine(ReadOnlySpan<float> samples)
+    {
+        static float Min(float a, float b) => a < b ? a : b;
+        static float Max(float a, float b) => a > b ? a : b;
+        static float Median(float a, float b, float c) => Max(Min(a, b), Min(Max(a, b), c));
+        static (float Low, float Mid, float High) Sort3(float a, float b, float c) =>
+            (Min(Min(a, b), c), Median(a, b, c), Max(Max(a, b), c));
+
+        var a = Sort3(samples[0], samples[1], samples[2]);
+        var b = Sort3(samples[3], samples[4], samples[5]);
+        var c = Sort3(samples[6], samples[7], samples[8]);
+        return Median(Max(Max(a.Low, b.Low), c.Low), Median(a.Mid, b.Mid, c.Mid), Min(Min(a.High, b.High), c.High));
     }
 
     public static (BackdropFrame? Frame, float? Luminance) CaptureGlass(ShellWindow panel, bool sampleTone)

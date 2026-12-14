@@ -41,6 +41,8 @@ internal sealed record Appearance(Material Material, int? Tint, int Transparency
 internal sealed record Preferences(Appearance Taskbar, Appearance Start, Appearance Folder, Appearance Tray)
 {
     public const int ConfigurationLimit = 5;
+    public int TaskbarPreviewRate { get; init; }
+    public int PanelPreviewRate { get; init; }
     public Dictionary<Surface, Appearance?[]>? Configurations { get; init; }
     public static Preferences Default => new(Appearance.Preset(Surface.Taskbar, Material.Glass),
         Appearance.Preset(Surface.Start, Material.Glass), Appearance.Preset(Surface.Folder, Material.Glass),

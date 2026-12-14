@@ -1,0 +1,56 @@
+using System.IO.MemoryMappedFiles;
+
+namespace DesktopGlass;
+
+// An appearance snapshot never owns or restarts a render schedule.
+internal readonly record struct PanelRenderProfile(int Opacity, int Blur, int Refraction, uint Tint)
+{
+    public static PanelRenderProfile From(Appearance a) => new(
+        100 - Math.Clamp(a.Transparency, 0, 100), Math.Clamp(a.Blur, 0, 30),
+        Math.Clamp(a.Refraction, 0, 100), unchecked((uint)(a.Tint ?? 0)));
+
+    // Mirrored by PanelAppearance.h. The lower half contains integer controls;
+    // the upper half carries ARGB exactly. Reserved bits stay zero.
+    public long Word => unchecked((long)(((ulong)Tint << 32) |
+        ((ulong)Opacity << 12) | ((ulong)Refraction << 5) | (uint)Blur));
+}
+
+// The private mapping is created before launch and owned by the child lifecycle.
+// Page-aligned x64 loads/stores publish all controls as one coherent snapshot.
+internal sealed unsafe class PanelRenderChannel : IDisposable
+{
+    private readonly MemoryMappedFile map;
+    private readonly MemoryMappedViewAccessor view;
+    private long? current;
+
+    public static string Name(string token) => $"Local\\DesktopGlass.Split.{token}.Appearance";
+
+    public PanelRenderChannel(string token, PanelRenderProfile initial)
+    {
+        map = MemoryMappedFile.CreateNew(Name(token), sizeof(long));
+        try
+        {
+            view = map.CreateViewAccessor(0, sizeof(long), MemoryMappedFileAccess.ReadWrite);
+            try { Publish(initial); }
+            catch { view.Dispose(); throw; }
+        }
+        catch { map.Dispose(); throw; }
+    }
+
+    public void Publish(PanelRenderProfile appearance)
+    {
+        var word = appearance.Word;
+        if (current == word) return;
+        byte* pointer = null;
+        view.SafeMemoryMappedViewHandle.AcquirePointer(ref pointer);
+        try { Volatile.Write(ref *(long*)(pointer + view.PointerOffset), word); }
+        finally { view.SafeMemoryMappedViewHandle.ReleasePointer(); }
+        current = word;
+    }
+
+    public void Dispose()
+    {
+        view.Dispose();
+        map.Dispose();
+    }
+}

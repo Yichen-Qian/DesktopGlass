@@ -19,16 +19,16 @@ internal sealed class TrayApp : ApplicationContext
     private bool dirty;
     private bool sessionStopped;
 
-    public TrayApp(string path, EventWaitHandle quit)
+    public TrayApp(string path, EventWaitHandle quit, string originalSettings)
     {
         this.path = path;
-        preferences = PreferencesStore.Load(path);
-        settings = new(() => preferences, UpdateSettings, ReadStartup, UpdateStartup, SaveConfiguration);
+        preferences = PreferencesStore.Load(File.Exists(path) ? path : originalSettings);
+        settings = new(() => preferences, UpdateSettings, ReadStartup, UpdateStartup, SaveConfiguration, UpdatePreviewRate);
         taskbarMaterial = new(preferences.Taskbar, ShellArea.Taskbar, inset: preferences.Tray, popup: preferences.Tray);
-        flyoutMaterial = new(preferences.Start, ShellArea.Flyouts, popup: preferences.Tray);
+        flyoutMaterial = new(preferences.Start, ShellArea.Flyouts, popup: preferences.Tray, panelRate: () => preferences.PanelPreviewRate);
         effects = new(() => preferences, () => taskbarMaterial.NativeTaskbarReady);
-        startMaterial = new(preferences.Start, inset: preferences.Folder, popup: preferences.Tray);
-        searchMaterial = new(preferences.Start, ShellArea.Search);
+        startMaterial = new(preferences.Start, inset: preferences.Folder, popup: preferences.Tray, panelRate: () => preferences.PanelPreviewRate);
+        searchMaterial = new(preferences.Start, ShellArea.Search, panelRate: () => preferences.PanelPreviewRate);
         menu.Items.Add("设置", null, (_, _) =>
         {
             settings.RefreshValues();
@@ -82,7 +82,7 @@ internal sealed class TrayApp : ApplicationContext
     private void UpdateSettings(Surface surface, Appearance update)
     {
         preferences = preferences.With(surface, update);
-        effects.InvalidateMaterial();
+        effects.InvalidateMaterial(surface);
         if (surface == Surface.Start)
         {
             startMaterial.SetAppearance(update);
@@ -98,6 +98,26 @@ internal sealed class TrayApp : ApplicationContext
             flyoutMaterial.SetPopupAppearance(update);
         }
         else taskbarMaterial.SetAppearance(update);
+        dirty = true;
+        saveTimer.Stop();
+        saveTimer.Start();
+    }
+
+    private void UpdatePreviewRate(Surface surface, int rate)
+    {
+        rate = SplitTaskbarPreview.ValidateRate(rate);
+        if (surface == Surface.Start)
+        {
+            if (preferences.PanelPreviewRate == rate) return;
+            preferences = preferences with { PanelPreviewRate = rate };
+        }
+        else if (surface == Surface.Taskbar)
+        {
+            if (preferences.TaskbarPreviewRate == rate) return;
+            preferences = preferences with { TaskbarPreviewRate = rate };
+            effects.InvalidateMaterial(surface);
+        }
+        else return;
         dirty = true;
         saveTimer.Stop();
         saveTimer.Start();

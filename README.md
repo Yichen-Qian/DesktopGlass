@@ -13,11 +13,11 @@ DesktopGlass 为 Windows 11 的任务栏、菜单与系统面板换上实时玻�
 | 快速设置 | 主面板，以及 Wi-Fi、蓝牙、声音输出等已适配的详情页 |
 | 输入法 | 「拼」左键打开的输入法选择器、「中／英」右键菜单及其子菜单，从 2.0.4 起支持 |
 
-目前 GitHub 最新发布为 **2.0.4**。已在 Windows 11 x64（22631）验证；其他系统版本、第三方美化工具和系统更新可能影响部分窗口，不承诺覆盖所有系统弹层或小组件。
+目前 GitHub 最新发布为 **2.0.6**。已在 Windows 11 x64（22631）验证；其他系统版本、第三方美化工具和系统更新可能影响部分窗口，不承诺覆盖所有系统弹层或小组件。
 
 ## 构建与运行
 
-从 [Releases](https://github.com/Yichen-Qian/DesktopGlass/releases) 下载 MSI 或免安装 ZIP。ZIP 解压到可写目录，保留应用与其随附 DLL，双击 `DesktopGlass.exe`。首次运行会生成 `Material` 目录，发行包不需要另装 .NET。
+从 [Releases](https://github.com/Yichen-Qian/DesktopGlass/releases) 下载 MSI 或免安装 ZIP。ZIP 解压到可写目录，保留应用与其随附 DLL，双击 `DesktopGlass.exe`。首次运行会生成 `Material` 目录，发行包不需要另装 .NET。 请保留 TaskbarSplit 目录及其中的文件。
 
 自行构建需 Windows 11 x64、PowerShell 7、.NET 8 SDK、Visual Studio 2022 的 x64 C++ 工具和 Windows SDK。在仓库根目录执行：
 
@@ -30,12 +30,20 @@ pwsh -File .\Native\Build-DesktopGlass.ps1 -OutputDirectory .\artifacts\release 
 
 ```powershell
 dotnet tool install wix --version 4.0.6 --tool-path .\artifacts\package-tools
+.\artifacts\package-tools\wix.exe extension add WixToolset.UI.wixext/4.0.6
 pwsh -File .\Packaging\Package-DesktopGlass.ps1 -DesktopGlassExe .\artifacts\release\DesktopGlass.exe -OutputDirectory .\artifacts\packages -Wix .\artifacts\package-tools\wix.exe
 ```
 
 产品源码在 `Native/`，独立回归在 `Tests/`，架构见 [ARCHITECTURE.md](ARCHITECTURE.md)。
 
 ## 版本改动
+
+### 2.0.6
+
+- 任务栏上沿可按设置实时折射，下沿保留圆角、亮边和流光，不再持续采集背景。打开隐藏托盘时，未遮挡的上沿继续更新。
+- 分离折射更新频率与模糊、折射强度等外观设置。可在设置中调整帧率，实际效果取决于屏幕刷新率和背景变化。
+- 在 Windows 11 23H2 x64、4K SDR、125% 缩放、165 Hz 的单屏环境验证了日历、快速设置和任务栏上沿的动态更新。其他硬件和系统版本不作同等表现承诺。
+- MSI 可选择安装目录，免安装 ZIP 随附渲染所需文件。
 
 ### 2.0.4
 

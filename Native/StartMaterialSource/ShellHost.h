@@ -6,6 +6,11 @@
 
 namespace shell_host {
 enum class Mode { System, ClearLight, Acrylic, Lens, Highlight, Tracking };
+// ClearLight is also the Search opening state while panel bounds are pending.
+constexpr bool SearchPageEnabled(Mode mode) noexcept
+{
+    return mode == Mode::ClearLight || mode == Mode::Lens || mode == Mode::Highlight || mode == Mode::Tracking;
+}
 constexpr int InitialPollIntervalMs(Mode mode, bool taskbarPopupMaterial) noexcept
 {
     return mode == Mode::System && !taskbarPopupMaterial ? 180 : 34;

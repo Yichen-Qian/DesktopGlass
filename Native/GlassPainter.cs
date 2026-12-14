@@ -18,34 +18,96 @@ internal static class GlassPainter
         return rect;
     }
 
-    internal sealed record RimFrame(Bitmap Material, Bitmap Backdrop, Rectangle CaptureBounds) : IDisposable
+    internal sealed class RimFrame(Bitmap material, RimBuffers.Buffer backdrop, Rectangle bounds,
+        ShellWindow window, Appearance appearance) : IDisposable
     {
+        public Bitmap Material { get; } = material;
+        private readonly object gate = new();
+        private bool disposed;
+
+        public void PaintPointer(Bitmap output, Point mouse, Appearance current, Rectangle dirty)
+        {
+            lock (gate)
+            {
+                if (!disposed)
+                    PaintRim(output, backdrop.Image, window, bounds, mouse, GlassFinish.Pointer, current, dirty);
+            }
+        }
+
+        // The worker never waits on a pointer paint. On contention or invalidation, render normally.
+        internal bool Matches(ShellWindow next, Appearance settings, Bitmap image, Rectangle region)
+        {
+            if (next != window || settings != appearance || region != bounds || !Monitor.TryEnter(gate))
+                return false;
+            try { return !disposed && SamePixels(backdrop.Image, image); }
+            finally { Monitor.Exit(gate); }
+        }
+
+        private static unsafe bool SamePixels(Bitmap a, Bitmap b)
+        {
+            if (a.Size != b.Size || a.PixelFormat != b.PixelFormat || a.PixelFormat != PixelFormat.Format32bppRgb)
+                return false;
+            var area = new Rectangle(Point.Empty, a.Size);
+            var left = a.LockBits(area, ImageLockMode.ReadOnly, PixelFormat.Format32bppRgb);
+            try
+            {
+                var right = b.LockBits(area, ImageLockMode.ReadOnly, PixelFormat.Format32bppRgb);
+                try
+                {
+                    if (left.Stride != area.Width * 4 || right.Stride != left.Stride) return false;
+                    var bytes = checked(left.Stride * area.Height);
+                    var x = new ReadOnlySpan<byte>((void*)left.Scan0, bytes);
+                    var y = new ReadOnlySpan<byte>((void*)right.Scan0, bytes);
+                    // Check the far edge first so a change there does not require a full scan.
+                    var tail = bytes - left.Stride;
+                    return x[tail..].SequenceEqual(y[tail..]) && x[..tail].SequenceEqual(y[..tail]);
+                }
+                finally { b.UnlockBits(right); }
+            }
+            finally { a.UnlockBits(left); }
+        }
+
         public void Dispose()
         {
-            Material.Dispose();
-            Backdrop.Dispose();
+            lock (gate)
+            {
+                if (disposed) return;
+                disposed = true;
+                Material.Dispose();
+                backdrop.Recycle();
+            }
         }
     }
 
-    public static RimFrame? CaptureRims(ShellWindow window, Appearance appearance)
+    // An unchanged result borrows nothing. Only a new frame transfers ownership to the UI.
+    internal readonly record struct RimUpdate(RimFrame? Frame, bool Unchanged = false);
+
+    public static RimUpdate CaptureRims(ShellWindow window, Appearance appearance, RimFrame? previous, RimBuffers buffers)
     {
-        if (CaptureBackdrop(window) is not { } capture) return null;
-        return BuildRimFrame(window, appearance, capture.Image, capture.Bounds);
+        if (CaptureBackdrop(window, buffers) is not { } capture) return default;
+        return BuildRimFrame(window, appearance, capture.Buffer, capture.Bounds, previous);
     }
 
-    // Takes ownership of the captured backdrop, including when the renderer rejects it.
-    internal static RimFrame? BuildRimFrame(ShellWindow window, Appearance appearance, Bitmap backdrop, Rectangle bounds)
+    internal static RimUpdate BuildRimFrame(ShellWindow window, Appearance appearance, RimBuffers.Buffer backdrop,
+        Rectangle bounds, RimFrame? previous)
     {
         Bitmap? material = null;
         var transferred = false;
         try
         {
+            if (previous?.Matches(window, appearance, backdrop.Image, bounds) == true)
+            {
+                transferred = true;
+                backdrop.Recycle();
+                return new(null, Unchanged: true);
+            }
+
             material = new Bitmap(window.Bounds.Width, window.Bounds.Height, PixelFormat.Format32bppPArgb);
-            if (!PaintRim(material, backdrop, window, bounds, Point.Empty, GlassFinish.Highlight, appearance))
-                return null;
-            var result = new RimFrame(material, backdrop, bounds);
+            if (!PaintRim(material, backdrop.Image, window, bounds, Point.Empty, GlassFinish.Highlight, appearance))
+                return default;
+            var result = new RimFrame(material, backdrop, bounds, window, appearance);
             transferred = true;
-            return result;
+            return new(result);
         }
         finally
         {
@@ -57,7 +119,7 @@ internal static class GlassPainter
         }
     }
 
-    private static (Bitmap Image, Rectangle Bounds)? CaptureBackdrop(ShellWindow window)
+    private static (RimBuffers.Buffer Buffer, Rectangle Bounds)? CaptureBackdrop(ShellWindow window, RimBuffers? pool = null)
     {
         var margin = (int)Math.Ceiling(32 * window.Scale);
         var bounds = Rectangle.Intersect(Rectangle.Inflate(window.Bounds, margin, margin),
@@ -65,19 +127,21 @@ internal static class GlassPainter
         if (!bounds.Contains(window.Bounds)) return null;
 
         // SRCCOPY omits our layered windows. Keep the sampled background separate from pointer rendering.
-        var image = new Bitmap(bounds.Width, bounds.Height, PixelFormat.Format32bppRgb);
+        var buffer = pool is null ? new RimBuffers.Buffer(bounds.Size) : pool.Take(bounds.Size);
+        if (buffer is null) return null;
+        var captured = false;
         try
         {
-            using var capture = Graphics.FromImage(image);
-            capture.CopyFromScreen(bounds.Location, Point.Empty, bounds.Size, CopyPixelOperation.SourceCopy);
-            return (image, bounds);
+            buffer.Capture(bounds.Location);
+            captured = true;
+            return (buffer, bounds);
         }
         catch (Exception error) when (error is System.ComponentModel.Win32Exception or System.Runtime.InteropServices.ExternalException)
         {
-            image.Dispose();
             System.Diagnostics.Trace.TraceWarning($"DesktopGlass rim capture: {error.Message}");
             return null;
         }
+        finally { if (!captured) buffer.Dispose(); }
     }
 
     public static Bitmap? MakeRims(ShellWindow window, Appearance appearance, Point pointer, GlassFinish finish, bool widgetBody)
@@ -87,7 +151,8 @@ internal static class GlassPainter
         try
         {
             if (CaptureBackdrop(window) is not { } capture) return null;
-            using var source = capture.Image;
+            using var buffer = capture.Buffer;
+            var source = buffer.Image;
             if (!PaintRim(output, source, window, capture.Bounds, pointer, finish, appearance)) return null;
             if (widgetBody) DrawWidgetBody(output, source, window, capture.Bounds, appearance);
             var result = output;
@@ -98,9 +163,55 @@ internal static class GlassPainter
     }
 
     public static bool PaintRim(Bitmap output, Bitmap backdrop, ShellWindow window, Rectangle captureBounds,
-        Point pointer, GlassFinish finish, Appearance appearance, Rectangle? dirty = null) =>
-        NativeGlassRenderer.Render(output, backdrop, window.Bounds, captureBounds, window.Scale, CornerRadius(window),
-            pointer, finish, appearance, dirty, preferGpu: window.Surface == Surface.Taskbar && finish == GlassFinish.Highlight);
+        Point pointer, GlassFinish finish, Appearance appearance, Rectangle? dirty = null)
+    {
+        if (window.Surface != Surface.Taskbar)
+            return NativeGlassRenderer.Render(output, backdrop, window.Bounds, captureBounds, window.Scale,
+                CornerRadius(window), pointer, finish, appearance, dirty);
+
+        // Keep the compatibility renderer on the same material policy as the
+        // high-refresh path: refraction on the upper rim, decoration elsewhere.
+        var bounds = SurfaceBounds(window);
+        var clip = Rectangle.Intersect(dirty ?? bounds, bounds);
+        var seam = Math.Min(bounds.Height, (int)Math.Ceiling(8 * window.Scale));
+        var upper = Rectangle.Intersect(clip, new Rectangle(0, 0, bounds.Width, seam));
+        if (upper.Width > 0 && upper.Height > 0 &&
+            !NativeGlassRenderer.Render(output, backdrop, window.Bounds, captureBounds, window.Scale,
+                CornerRadius(window), pointer, finish, appearance, upper,
+                preferGpu: !dirty.HasValue && finish == GlassFinish.Highlight)) return false;
+        var decoration = Rectangle.Intersect(clip,
+            Rectangle.FromLTRB(0, seam, bounds.Width, bounds.Height));
+        if (decoration.Width > 0 && decoration.Height > 0)
+            PaintStaticTaskbarRim(output, bounds, decoration, window.Scale, appearance);
+        return true;
+    }
+
+    private static void PaintStaticTaskbarRim(Bitmap output, Rectangle bounds, Rectangle clip, float scale, Appearance appearance)
+    {
+        using var graphics = Graphics.FromImage(output);
+        graphics.SetClip(clip);
+        graphics.CompositingMode = CompositingMode.SourceCopy;
+        using var clear = new SolidBrush(Color.Transparent);
+        graphics.FillRectangle(clear, clip);
+        graphics.CompositingMode = CompositingMode.SourceOver;
+        graphics.SmoothingMode = SmoothingMode.AntiAlias;
+
+        var inset = Math.Max(.5f, scale * .6f);
+        var left = bounds.Left + inset; var right = bounds.Right - inset;
+        var top = bounds.Top + inset; var bottom = bounds.Bottom - inset;
+        if (right <= left || bottom <= top) return;
+        var radius = Math.Min(16 * scale, Math.Min(right - left, bottom - top) * .5f);
+        using var shape = new GraphicsPath();
+        var d = radius * 2;
+        shape.AddArc(left, top, d, d, 180, 90);
+        shape.AddArc(right - d, top, d, d, 270, 90);
+        shape.AddArc(right - d, bottom - d, d, d, 0, 90);
+        shape.AddArc(left, bottom - d, d, d, 90, 90);
+        shape.CloseFigure();
+        var color = appearance.Tint is int tint ? Color.FromArgb(tint) : Color.White;
+        using var pen = new Pen(Color.FromArgb(27, color), Math.Max(1f, scale));
+        graphics.DrawPath(pen, shape);
+    }
 
     public static Rectangle PointerRimBounds(ShellWindow window, Point pointer)
     {
@@ -160,39 +271,48 @@ internal static class GlassPainter
         canvas.DrawImageUnscaled(body, 0, 0);
     }
 
-    public static Rectangle ControlGlintBounds(ShellWindow window, ShellControl[] controls, Point mouse)
+    // One instance per layer. Only value data for the current frame is retained.
+    internal sealed class ControlGlints
     {
-        var affected = Rectangle.Empty;
-        foreach (var control in controls)
-        {
-            var box = Local(control.Bounds, window.Bounds.Location);
-            if (Distance(box, mouse, 7 * window.Scale) >= 21 * window.Scale) continue;
-            var padded = Rectangle.Inflate(box, 2, 2);
-            affected = affected.IsEmpty ? padded : Rectangle.Union(affected, padded);
-        }
-        return Clip(affected, SurfaceBounds(window));
-    }
+        private readonly List<(Rectangle Box, double Outside)> hits = new();
+        private Point mouse;
+        private float scale;
 
-    public static void PaintGlints(Graphics graphics, ShellWindow window, ShellControl[] controls, Appearance appearance, Point mouse)
-    {
-        graphics.SmoothingMode = SmoothingMode.AntiAlias;
-        var local = controls.Select(control => Local(control.Bounds, window.Bounds.Location));
-        foreach (var box in local)
+        public Rectangle Prepare(ShellWindow window, ShellControl[] controls, Point pointer)
         {
-            var outside = Distance(box, mouse, 7 * window.Scale);
-            var reach = 21 * window.Scale;
-            if (outside >= reach) continue;
-            var closeness = 1 - Math.Max(0, outside) / reach;
-            var depth = Math.Clamp(-2 * outside / Math.Min(box.Width, box.Height), 0, 1);
-            var radius = (16 + 16 * Math.Sqrt(depth)) * window.Scale + Math.Max(0, outside) * .75;
-            var opacity = (appearance.Material == Material.Contrast ? 152 : 132) * Math.Pow(closeness, 1.35);
-            var cornerRadius = box.Width > 2 * box.Height ? box.Height / 2f : 7 * window.Scale;
-            if (outside <= 0)
-                DrawLocal(graphics, box, new Point(box.Left + box.Width / 2, box.Top + box.Height / 2),
-                    Math.Max(box.Width, box.Height) * 1.4, 100, cornerRadius, 1.1f * window.Scale, appearance);
-            DrawLocal(graphics, box, mouse, radius, (int)opacity, cornerRadius, 1.25f * window.Scale, appearance);
+            hits.Clear();
+            mouse = pointer;
+            scale = window.Scale;
+            var affected = Rectangle.Empty;
+            foreach (var control in controls)
+            {
+                var box = Local(control.Bounds, window.Bounds.Location);
+                var outside = Distance(box, mouse, 7 * scale);
+                if (outside >= 21 * scale) continue;
+                hits.Add((box, outside));
+                var padded = Rectangle.Inflate(box, 2, 2);
+                affected = affected.IsEmpty ? padded : Rectangle.Union(affected, padded);
+            }
+            return Clip(affected, SurfaceBounds(window));
         }
 
+        public void Paint(Graphics graphics, Appearance appearance)
+        {
+            graphics.SmoothingMode = SmoothingMode.AntiAlias;
+            var reach = 21 * scale;
+            foreach (var (box, outside) in hits)
+            {
+                var closeness = 1 - Math.Max(0, outside) / reach;
+                var depth = Math.Clamp(-2 * outside / Math.Min(box.Width, box.Height), 0, 1);
+                var radius = (16 + 16 * Math.Sqrt(depth)) * scale + Math.Max(0, outside) * .75;
+                var opacity = (appearance.Material == Material.Contrast ? 152 : 132) * Math.Pow(closeness, 1.35);
+                var cornerRadius = box.Width > 2 * box.Height ? box.Height / 2f : 7 * scale;
+                if (outside <= 0)
+                    DrawLocal(graphics, box, new Point(box.Left + box.Width / 2, box.Top + box.Height / 2),
+                        Math.Max(box.Width, box.Height) * 1.4, 100, cornerRadius, 1.1f * scale, appearance);
+                DrawLocal(graphics, box, mouse, radius, (int)opacity, cornerRadius, 1.25f * scale, appearance);
+            }
+        }
     }
 
     private static Rectangle Clip(Rectangle rect, Rectangle bounds)

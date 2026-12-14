@@ -8,6 +8,7 @@
 #include <winrt/Windows.UI.Xaml.Hosting.h>
 #include <winrt/Windows.UI.Xaml.Media.h>
 #include "BackdropBlur.h"
+#include "BlurInsetGeometry.h"
 #include <algorithm>
 
 namespace xaml = winrt::Windows::UI::Xaml;
@@ -92,7 +93,7 @@ void SurfaceBlur::Clear() noexcept
     pixels = 0;
 }
 
-bool SurfaceBlur::Apply(xaml::FrameworkElement const& background, int strength, float radius)
+bool SurfaceBlur::Apply(xaml::FrameworkElement const& background, int strength, float radius, bool separateEdge)
 {
     if (strength <= 0 || !background) { Clear(); return false; }
     if (owner.get() != background) Clear();
@@ -146,8 +147,11 @@ bool SurfaceBlur::Apply(xaml::FrameworkElement const& background, int strength, 
             const auto offset = background.TransformToVisual(host).TransformPoint({0,0});
             const auto width = static_cast<float>(background.ActualWidth());
             const auto height = static_cast<float>(background.ActualHeight());
-            const winrt::Windows::Foundation::Numerics::float3 point{offset.X, offset.Y, 0.f};
-            const winrt::Windows::Foundation::Numerics::float2 size{width, height}, corners{radius, radius};
+            const auto geometry = BlurInsetGeometry(width, height, radius, separateEdge);
+            const winrt::Windows::Foundation::Numerics::float3 point{
+                offset.X + geometry.inset, offset.Y + geometry.inset, 0.f};
+            const winrt::Windows::Foundation::Numerics::float2 size{geometry.width, geometry.height},
+                corners{geometry.radius, geometry.radius};
             if (visual.Offset() != point) visual.Offset(point);
             if (visual.Size() != size) { visual.Size(size); outline.Size(size); }
             if (outline.CornerRadius() != corners) outline.CornerRadius(corners);

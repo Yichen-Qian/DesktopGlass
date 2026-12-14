@@ -26,6 +26,8 @@ internal static class PreferencesStore
                 return new(value.Taskbar.Validated(), value.Start.Validated(), folder.Validated(),
                     value.Tray?.Validated() ?? Preferences.Default.Tray)
                 {
+                    TaskbarPreviewRate = SplitTaskbarPreview.ValidateRate(value.TaskbarPreviewRate),
+                    PanelPreviewRate = SplitTaskbarPreview.ValidateRate(value.PanelPreviewRate),
                     Configurations = value.Configurations?.Where(pair => Enum.IsDefined(pair.Key) && pair.Value is not null)
                         .ToDictionary(pair => pair.Key, pair => pair.Value.Take(Preferences.ConfigurationLimit)
                             .Select(entry => entry?.Validated()).ToArray())

@@ -7,6 +7,8 @@ namespace DesktopGlass;
 internal readonly record struct PanelObservation(ShellWindow? Panel, float? Luminance, BackdropFrame? Glass, bool CaptureFailed)
     : IDisposable
 {
+    public ShellWindow[]? FlyoutPlates { get; init; }
+
     public static PanelObservation Read(ShellWindow? panel, bool exposed, Func<Rectangle, float?>? tone,
         Func<ShellWindow, bool, (BackdropFrame? Frame, float? Luminance)>? glass)
     {

@@ -3,6 +3,7 @@
 #include "SearchGlass.h"
 #include <winrt/Windows.Foundation.Collections.h>
 #include <string>
+#include <utility>
 
 namespace search_glass {
 
@@ -13,7 +14,8 @@ constexpr wchar_t stylePage[] = LR"JS((function (dark, red, green, blue, density
     var key = '__desktopGlassSearch';
     var old = window[key];
     if (old) {
-        old.palette.textContent = theme();
+        var css = theme();
+        if (old.palette.textContent !== css) old.palette.textContent = css;
         return 'ready';
     }
     function theme() {
@@ -26,6 +28,13 @@ constexpr wchar_t stylePage[] = LR"JS((function (dark, red, green, blue, density
             '#qfContainer ul.suggsList,#qfContainer li.suggestion.selectable,#qfContainer #optionsButton,#localPane.previewContainer{' +
             'background:' + panel + '!important;border-color:rgba(164,191,217,.20)!important;' +
             'box-shadow:none!important}' +
+            // Search Home reserves a transparent border for input feedback. Keep its layout and hit area.
+            '#root.zeroInput19H1 #qfContainer ul.suggsList,' +
+            '#root.zeroInput19H1 #qfContainer li.suggestion.selectable:not(:focus):not(.sa_hv):not([aria-selected=true]),' +
+            '#root.zeroInput19H1 #qfContainer li.suggestion.selectable:hover{' +
+            'background:transparent!important;border-color:transparent!important}' +
+            '#root.zeroInput19H1 #qfContainer li.suggestion.selectable:hover:focus-visible{' +
+            'outline-color:transparent!important}' +
             '#qfContainer li.suggestion.selectable .suggDetailsContainer,#qfContainer li.suggestion.selectable .suggContainer{' +
             'background:transparent!important;box-shadow:none!important}' +
             '#root .scope-tile:not([aria-selected=true]) .scope-tile__title{' +
@@ -33,6 +42,7 @@ constexpr wchar_t stylePage[] = LR"JS((function (dark, red, green, blue, density
             '#qfContainer li.suggestion.selectable:focus-visible,#qfContainer #optionsButton:focus-visible{' +
             'outline:1px solid rgba(141,183,234,.84)!important;outline-offset:-2px}';
     }
+    if (!document.head || !document.body) return 'pending';
     var palette = document.createElement('style');
     palette.textContent = theme();
     document.head.appendChild(palette);
@@ -54,7 +64,15 @@ constexpr wchar_t stylePage[] = LR"JS((function (dark, red, green, blue, density
         g.clearRect(0,0,innerWidth,innerHeight);
         if (!pointer) return;
         var px = pointer[0], py = pointer[1];
-        var items = document.querySelectorAll('#qfContainer li.suggestion.selectable,#qfContainer #optionsButton');
+        var targets = '#qfContainer li.suggestion.selectable,#qfContainer #optionsButton';
+        var items;
+        if (document.querySelector('#root.zeroInput19H1')) {
+            // On Home, illuminate only the hit item, including when its icon or label is under the pointer.
+            var hit = document.elementFromPoint(px,py);
+            var itemAtPointer = hit && hit.closest(targets);
+            if (!itemAtPointer) return;
+            items = [itemAtPointer];
+        } else items = document.querySelectorAll(targets);
         for (var i=0;i<items.length;i++) {
             var item=items[i], box=item.getBoundingClientRect();
             var x=box.left+1, y=box.top+1, w=box.width-2, h=box.height-2;
@@ -81,7 +99,9 @@ constexpr wchar_t stylePage[] = LR"JS((function (dark, red, green, blue, density
     window.addEventListener('blur',exit);
     document.addEventListener('scroll',queue,true);
     window[key] = {palette:palette, point:function (x,y) {
-        pointer=x<0 || y<0 || x>=innerWidth || y>=innerHeight ? null : [x,y]; queue();
+        var outside=x<0 || y<0 || x>=innerWidth || y>=innerHeight;
+        if (outside && !pointer) return;
+        pointer=outside ? null : [x,y]; queue();
     }, dispose:function () {
         document.removeEventListener('pointermove',move,true);
         document.removeEventListener('mousemove',move,true);
@@ -95,11 +115,33 @@ constexpr wchar_t stylePage[] = LR"JS((function (dark, red, green, blue, density
 
 }
 
-void Surface::Apply(bool enabled, bool lightText, int blur, int tint, int pointerX, int pointerY)
+void Surface::Apply(bool enabled, bool lightText, int blur, int tint, int pointerX, int pointerY, bool newDocument)
 {
+    if (newDocument)
+    {
+        // A completion from the previous document says nothing about this one.
+        update = nullptr;
+        wasEnabled = false;
+        nextRefresh = 0;
+    }
+    if (!enabled && !wasEnabled && !update) return;
     auto web = view.get();
-    if (!web || !web.IsLoaded() || !web.XamlRoot() || !web.XamlRoot().IsHostVisible() ||
-        (update && update.Status() == winrt::Windows::Foundation::AsyncStatus::Started)) return;
+    if (!web) return;
+    if (!newDocument && enabled && (!web.IsLoaded() || !web.XamlRoot() || !web.XamlRoot().IsHostVisible())) return;
+    if (update)
+    {
+        using winrt::Windows::Foundation::AsyncStatus;
+        if (update.Status() == AsyncStatus::Started) return;
+        auto finished = std::exchange(update, nullptr);
+        bool ready = false;
+        try { ready = finished.Status() == AsyncStatus::Completed && finished.GetResults() == L"ready"; }
+        catch (winrt::hresult_error const&) {}
+        if (!ready)
+        {
+            nextRefresh = 0;
+            wasEnabled = true; // A failed removal must also be retried.
+        }
+    }
     const auto uri = web.Source();
     if (!uri || uri.SchemeName() != L"ms-appx-web" || uri.Host() != L"microsoftwindows.client.cbs") return;
     const auto now = GetTickCount64();
@@ -118,15 +160,15 @@ void Surface::Apply(bool enabled, bool lightText, int blur, int tint, int pointe
             script += L"(" + std::to_wstring(lightText) + L"," + std::to_wstring((color >> 16) & 255) + L"," +
                 std::to_wstring((color >> 8) & 255) + L"," + std::to_wstring(color & 255) + L"," +
                 std::to_wstring(opacity) + L"));";
-            nextRefresh = now + 900;
         }
         script += L"window.__desktopGlassSearch && window.__desktopGlassSearch.point(" + std::to_wstring(pointerX) + L"," +
-            std::to_wstring(pointerY) + L");'ready'";
+            std::to_wstring(pointerY) + L");window.__desktopGlassSearch ? 'ready' : 'pending'";
     }
     else script = L"(window.__desktopGlassSearch && window.__desktopGlassSearch.dispose()) || 'ready'";
     auto arguments = winrt::single_threaded_vector<winrt::hstring>();
     arguments.Append(winrt::hstring(script));
     update = web.InvokeScriptAsync(L"eval", arguments);
+    if (enabled && refresh) nextRefresh = now + 900;
     wasEnabled = enabled;
     lastLightText = lightText;
     lastBlur = blur;

@@ -37,6 +37,11 @@ float4 PS(float4 pos: SV_POSITION):SV_TARGET {
     float lens=saturate((bevel*(2.35+curvature*.95)+.28*shoulder)*refraction);
     float reflected=(bevel+.17*shoulder)*(.13+.22*curvature)*strength;
     float side=lip*.095*n.x*n.x*strength;
+    if(pos.y>=8.0*scale) {
+        const float edgeAlpha=coverage*min(.38,spec+side*.50+lip*(.035+.050*bottom));
+        const float3 ink=tint>>24 ? float3((tint>>16)&255,(tint>>8)&255,tint&255)/255.0 : float3(1,1,1);
+        return float4(ink*edgeAlpha,edgeAlpha);
+    }
     float a=clamp(spec+lens*(.33+.22*opacity)+reflected+side,0,.63+.3*spec);
     float2 p=floor(pos.xy)+origin;
     float2 tangent=float2(-n.y,n.x)*sqrt(blur)*scale;

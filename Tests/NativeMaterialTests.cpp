@@ -79,6 +79,12 @@ static_assert(!popup_glass::ConfirmedImeMenu(3, false, false));
 static_assert(!popup_glass::ConfirmedImeMenu(3, true, true));
 static_assert(popup_glass::ConfirmedImeMenu(3, true, false));
 #include "ShellHost.h"
+static_assert(!shell_host::SearchPageEnabled(shell_host::Mode::System));
+static_assert(shell_host::SearchPageEnabled(shell_host::Mode::ClearLight));
+static_assert(!shell_host::SearchPageEnabled(shell_host::Mode::Acrylic));
+static_assert(shell_host::SearchPageEnabled(shell_host::Mode::Lens));
+static_assert(shell_host::SearchPageEnabled(shell_host::Mode::Highlight));
+static_assert(shell_host::SearchPageEnabled(shell_host::Mode::Tracking));
 #include <array>
 #include <cstring>
 #include <iostream>

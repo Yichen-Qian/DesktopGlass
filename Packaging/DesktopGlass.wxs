@@ -20,6 +20,16 @@
             <RegistryValue Root="HKCU" Key="Software\DesktopGlass\Installer"
                            Name="TaskbarGpu" Type="integer" Value="1" KeyPath="yes" />
           </Component>
+          <Directory Id="TaskbarSplitFolder" Name="TaskbarSplit">
+            <Component Id="TaskbarSplitRuntime" Guid="{177BEADC-AC31-498D-9643-46E54109A378}">
+              <File Id="SplitWorkerExe" Source="$(var.SplitWorker)" />
+              <File Id="TaskbarOpticsShader" Source="$(var.TaskbarOptics)" />
+              <File Id="PanelOpticsShader" Source="$(var.PanelOptics)" />
+              <RemoveFolder Id="RemoveTaskbarSplitFolder" On="uninstall" />
+              <RegistryValue Root="HKCU" Key="Software\DesktopGlass\Installer"
+                             Name="SplitRuntime" Type="integer" Value="1" KeyPath="yes" />
+            </Component>
+          </Directory>
         </Directory>
       </Directory>
     </StandardDirectory>
@@ -31,10 +41,35 @@
                        Name="Shortcut" Type="integer" Value="1" KeyPath="yes" />
       </Component>
     </StandardDirectory>
+    <!-- A preselected desktop link is still optional. Autostart is opt-in. -->
+    <Property Id="DG_DESKTOP_SHORTCUT" Value="1" Secure="yes" />
+    <Property Id="DG_START_WITH_WINDOWS" Secure="yes" />
+    <StandardDirectory Id="DesktopFolder">
+      <Component Id="DesktopGlassDesktopLink" Guid="{98CC23C8-9F2C-4CD0-8C80-202BE11DAB13}"
+                 Condition="DG_DESKTOP_SHORTCUT = &quot;1&quot;">
+        <Shortcut Id="DesktopDesktopGlass" Name="DesktopGlass" Target="[#DesktopGlassExe]"
+                  WorkingDirectory="INSTALLFOLDER" />
+        <RegistryValue Root="HKCU" Key="Software\DesktopGlass\Installer"
+                       Name="DesktopLink" Type="integer" Value="1" KeyPath="yes" />
+      </Component>
+    </StandardDirectory>
+    <!-- Same per-user Run value that the app's own startup setting reads and writes. -->
+    <Component Id="DesktopGlassLogon" Directory="INSTALLFOLDER"
+               Guid="{AF098233-F2E7-4500-B8B1-797B0245D90C}" Condition="DG_START_WITH_WINDOWS = &quot;1&quot;">
+      <RegistryValue Root="HKCU" Key="Software\Microsoft\Windows\CurrentVersion\Run"
+                     Name="DesktopGlass" Type="string" Value="&quot;[#DesktopGlassExe]&quot;" />
+      <RegistryValue Root="HKCU" Key="Software\DesktopGlass\Installer"
+                     Name="LogonOption" Type="integer" Value="1" KeyPath="yes" />
+    </Component>
+    <Property Id="WIXUI_INSTALLDIR" Value="INSTALLFOLDER" />
+    <UIRef Id="DesktopGlassInstallUI" />
     <Feature Id="DesktopGlass" Title="DesktopGlass" Level="1">
       <ComponentRef Id="DesktopGlassProgram" />
       <ComponentRef Id="TaskbarGpu" />
+      <ComponentRef Id="TaskbarSplitRuntime" />
       <ComponentRef Id="DesktopGlassShortcut" />
+      <ComponentRef Id="DesktopGlassDesktopLink" />
+      <ComponentRef Id="DesktopGlassLogon" />
     </Feature>
   </Package>
 </Wix>

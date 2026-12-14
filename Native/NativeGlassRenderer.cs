@@ -48,11 +48,12 @@ internal static class NativeGlassRenderer
                 var captureBounds = new Bounds(capture);
                 var clip = new Bounds(dirty ?? new Rectangle(Point.Empty, canvas.Size));
                 var optics = new Optics(appearance);
-                if (preferGpu && !dirty.HasValue)
+                if (preferGpu)
                 {
+                    var gpuClip = new Bounds(new Rectangle(Point.Empty, canvas.Size));
                     var backend = !GpuDisabled && GpuRenderer.Value is { } gpu
                         ? gpu(output.Scan0, output.Stride, panelBounds, scale, radius, pointer, (int)finish,
-                            optics, input.Scan0, input.Stride, captureBounds, clip)
+                            optics, input.Scan0, input.Stride, captureBounds, gpuClip)
                         : 0;
                     RecordBackend(backend);
                     if (backend != 0) return true;

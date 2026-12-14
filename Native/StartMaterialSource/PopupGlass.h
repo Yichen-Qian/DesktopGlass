@@ -13,7 +13,7 @@ struct Appearance
 {
     float opacity, refraction;
     int blur, bodyOpacity, material, textTone;
-    unsigned int tint;
+    unsigned int tint; bool separateBlurEdge = false;
 };
 HWND InputSwitcherWindow() noexcept;
 void ObserveInputSwitcher(HWND window, winrt::Windows::UI::Xaml::FrameworkElement const& item);

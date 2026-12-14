@@ -31,13 +31,17 @@ internal sealed partial class SettingsForm : Form
     private readonly Button customColor;
     private readonly (FlowLayoutPanel Row, Slider Slider, ValueField Number) transparency, blur, refraction, bodyOpacity;
     private readonly CheckBox startup;
+    private readonly FlowLayoutPanel ratePanel;
+    private readonly ComboBox frameRate;
+    private readonly Label rateTitle;
+    private static readonly int[] previewRates = [0, 30, 60, 120, -1];
     private readonly Func<bool> readStartup;
     private Surface surface;
     private bool refreshing;
 
     public SettingsForm(Func<Preferences> read, Action<Surface, Appearance> write,
         Func<bool> readStartup, Action<bool> writeStartup,
-        Action<Surface, int, Appearance> writeConfiguration)
+        Action<Surface, int, Appearance> writeConfiguration, Action<Surface, int> writeFrameRate)
     {
         this.read = read;
         this.write = write;
@@ -75,6 +79,7 @@ internal sealed partial class SettingsForm : Form
         header.Controls.Add(close);
         startup = new StartupSwitch { Text = "开机启动", Dock = DockStyle.Bottom, Height = 40,
             ForeColor = ink, BackColor = paper };
+        startup.Enabled = false; // An independent preview must never replace the installed program's Run entry.
         startup.CheckedChanged += (_, _) =>
         {
             if (!refreshing) writeStartup(startup.Checked);
@@ -181,6 +186,32 @@ internal sealed partial class SettingsForm : Form
         textSettings.Controls.Add(tones);
         right.Controls.Add(textSettings);
         bodyOpacity = AddMeasure(left, "底色不透明度", "%", 100, (p, v) => p with { BodyOpacity = v });
+        ratePanel = new FlowLayoutPanel { AutoSize = true, FlowDirection = FlowDirection.TopDown,
+            WrapContents = false, Margin = new(0, 4, 0, 0) };
+        rateTitle = Label("边缘折射帧率（实验）");
+        ratePanel.Controls.Add(rateTitle);
+        frameRate = new ComboBox { Width = 190, DropDownStyle = ComboBoxStyle.DropDown, MaxLength = 14,
+            AccessibleName = "边缘折射帧率（实验）", Name = "TaskbarPreviewRate" };
+        frameRate.Items.AddRange(["原渲染（回退）", "30 帧", "60 帧", "120 帧", "跟随屏幕刷新率"]);
+        frameRate.SelectedIndexChanged += (_, _) =>
+        {
+            if (!refreshing && frameRate.SelectedIndex >= 0) writeFrameRate(surface, previewRates[frameRate.SelectedIndex]);
+        };
+        void CommitTypedRate()
+        {
+            if (refreshing || surface is not (Surface.Taskbar or Surface.Start) || frameRate.SelectedIndex >= 0) return;
+            if (int.TryParse(frameRate.Text.Trim(), out var rate) && rate is >= 15 and <= 360) writeFrameRate(surface, rate);
+            else RefreshValues();
+        }
+        frameRate.Validated += (_, _) => CommitTypedRate();
+        frameRate.KeyDown += (_, args) =>
+        {
+            if (args.KeyCode != Keys.Enter) return;
+            args.SuppressKeyPress = true;
+            CommitTypedRate();
+        };
+        ratePanel.Controls.Add(frameRate);
+        right.Controls.Add(ratePanel);
         var reset = Button("恢复默认", () => Change(_ => Preferences.Default.For(surface)));
         reset.Size = new(110, 38);
         reset.Margin = new(0, 8, 0, 0);
@@ -361,6 +392,11 @@ internal sealed partial class SettingsForm : Form
                 colors[i].FlatAppearance.BorderSize = palette[i].Color == value.Tint ? 2 : 1;
             }
             customColor.FlatAppearance.BorderSize = palette.Any(entry => entry.Color == value.Tint) ? 1 : 2;
+            ratePanel.Visible = surface is Surface.Taskbar or Surface.Start;
+            rateTitle.Text = surface == Surface.Start ? "开始／搜索／系统面板折射帧率（实验）" : "任务栏边缘折射帧率（实验）";
+            var rate = surface == Surface.Start ? read().PanelPreviewRate : read().TaskbarPreviewRate;
+            frameRate.SelectedIndex = Array.IndexOf(previewRates, rate);
+            if (frameRate.SelectedIndex < 0) frameRate.Text = rate.ToString();
             textSettings.Visible = surface == Surface.Start;
             var showBody = surface is Surface.Folder or Surface.Tray;
             bodyOpacity.Slider.Visible = showBody;

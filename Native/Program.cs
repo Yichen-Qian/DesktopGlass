@@ -27,9 +27,12 @@ internal static class Program
         using var guard = new Mutex(true, @"Local\DesktopGlass.Tray", out var firstInstance);
         if (!firstInstance) return;
         using var quit = new EventWaitHandle(false, EventResetMode.AutoReset, QuitEventName);
-        var path = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-            "DesktopGlass", "settings.json");
-        using var tray = new TrayApp(path, quit);
+        var home = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "DesktopGlass");
+        var original = Path.Combine(home, "settings.json");
+        var requestedPath = Environment.GetEnvironmentVariable("DESKTOPGLASS_SPLIT_TEST_SETTINGS");
+        var path = !string.IsNullOrWhiteSpace(requestedPath) && Path.IsPathFullyQualified(requestedPath)
+            ? requestedPath : original;
+        using var tray = new TrayApp(path, quit, original);
         Application.Run(tray);
     }
 }

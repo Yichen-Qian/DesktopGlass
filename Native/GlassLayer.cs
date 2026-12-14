@@ -24,7 +24,9 @@ internal sealed class GlassLayer : NativeWindow, IDisposable
     private GlassFinish paintedFinish;
     private Bitmap? previousContent;
     private Rectangle previousTaskbarLight;
+    private readonly GlassPainter.ControlGlints glints = new();
     private GlassPainter.RimFrame? taskbarRims;
+    public GlassPainter.RimFrame? TaskbarRims => taskbarRims;
     public bool HasTaskbarRims => taskbarRims is not null;
 
     // Rim frames arrive from the capture worker and are owned by this window.
@@ -34,13 +36,26 @@ internal sealed class GlassLayer : NativeWindow, IDisposable
         taskbarRims = next;
     }
 
-    public GlassLayer()
+    private bool controlVisible;
+    private Rectangle controlDamage;
+    private Appearance? controlAppearance;
+    private Point controlPointer;
+
+    public GlassLayer(bool interactionOnly = false)
     {
         CreateHandle(new CreateParams
         {
-            Caption = "DesktopGlass.EdgeLayer", Style = unchecked((int)0x80000000),
+            Caption = interactionOnly ? "DesktopGlass.ControlGlintLayer" : "DesktopGlass.EdgeLayer", Style = unchecked((int)0x80000000),
             ExStyle = 0x80000 | 0x20 | 0x80 | 0x08000000 | 8 // layered, transparent, tool window, no activate, topmost
         });
+        // The independent interaction layer must not become input to the
+        // worker's BitBlt recapture of the lower taskbar.
+        if (interactionOnly && !SetWindowDisplayAffinity(Handle, 0x11))
+        {
+            var error = Marshal.GetLastWin32Error();
+            DestroyHandle();
+            throw new System.ComponentModel.Win32Exception(error);
+        }
         memoryDc = CreateCompatibleDC(IntPtr.Zero);
         if (memoryDc == IntPtr.Zero)
         {
@@ -73,22 +88,6 @@ internal sealed class GlassLayer : NativeWindow, IDisposable
         return false;
     }
 
-    // Used by the live check to count composited screen changes at the painted rim.
-    public (int ChangedRim, int ChangedOutside) MeasureScreenChanges(Bitmap before, Bitmap after)
-    {
-        int changedRim = 0, changedOutside = 0;
-        for (var y = 1; y < area.Height; y += 3)
-        for (var x = 1; x < area.Width; x += 3)
-        {
-            var a = before.GetPixel(x, y);
-            var b = after.GetPixel(x, y);
-            if (Math.Abs(a.R - b.R) + Math.Abs(a.G - b.G) + Math.Abs(a.B - b.B) < 15) continue;
-            if ((taskbarRims?.Material ?? material)?.GetPixel(x, y).A > 0) changedRim++;
-            else changedOutside++;
-        }
-        return (changedRim, changedOutside);
-    }
-
     public int CountRenderedSamples()
     {
         if (frame is null) return 0;
@@ -99,33 +98,39 @@ internal sealed class GlassLayer : NativeWindow, IDisposable
         return count;
     }
 
-    public void Paint(ShellWindow window, ShellControl[] controls, Appearance appearance, Point mouse, bool rebuild,
+    // False means the overlay has no content. A scan must not show it again.
+    public bool Paint(ShellWindow window, ShellControl[] controls, Appearance appearance, Point mouse, bool rebuild,
         GlassFinish finish = GlassFinish.Pointer, Bitmap? widgetContent = null, bool cachedTaskbar = false)
     {
         var box = window.Bounds;
-        EnsureBitmap(box.Size);
         if (cachedTaskbar)
         {
+            EnsureBitmap(box.Size);
             PaintTaskbar(window, controls, appearance, mouse, rebuild || area != box);
-            return;
+            return true;
         }
+        // The tray body belongs to Explorer. Its only local pixels are control glints.
+        var reach = (int)Math.Ceiling(14 * window.Scale);
+        var glint = finish == GlassFinish.Pointer && Rectangle.Inflate(box, reach, reach).Contains(mouse);
+        if (window.Surface == Surface.Tray)
+        {
+            if (glint) return PaintControlOnly(window, controls, appearance, mouse, rebuild);
+            ClearControlOnly();
+            return false;
+        }
+        EnsureBitmap(box.Size);
         rebuild |= box != area || material is null || finish != paintedFinish;
         paintedFinish = finish;
         area = box;
         var local = new Point(mouse.X - box.Left, mouse.Y - box.Top);
-        // This follows cursor position directly and never starts a timed menu animation.
-        var reach = (int)Math.Ceiling(14 * window.Scale);
-        var glint = finish == GlassFinish.Pointer && Rectangle.Inflate(area, reach, reach).Contains(mouse);
         Point? rimPointer = finish == GlassFinish.Pointer && GlassPainter.IsNearRim(window, local) ? mouse : null;
         var now = Environment.TickCount64;
-        var rimChanged = window.Surface != Surface.Tray && rimPointer != lastRimPointer && now >= nextRimFrame;
+        var rimChanged = rimPointer != lastRimPointer && now >= nextRimFrame;
         rebuild |= rimChanged;
-        if (!rebuild && previousContent == widgetContent && (!glint && !hadGlint || glint && lastPointer == local)) return;
+        if (!rebuild && previousContent == widgetContent && (!glint && !hadGlint || glint && lastPointer == local)) return true;
         if (rebuild)
         {
-            var next = window.Surface == Surface.Tray
-                ? new Bitmap(box.Width, box.Height, PixelFormat.Format32bppPArgb)
-                : GlassPainter.MakeRims(window, appearance, rimPointer ?? new Point(int.MinValue / 2, int.MinValue / 2),
+            var next = GlassPainter.MakeRims(window, appearance, rimPointer ?? new Point(int.MinValue / 2, int.MinValue / 2),
                     finish, widgetContent is not null);
             if (next is not null)
             {
@@ -142,13 +147,56 @@ internal sealed class GlassLayer : NativeWindow, IDisposable
             else graphics.Clear(Color.Transparent);
             graphics.CompositingMode = CompositingMode.SourceOver;
             if (widgetContent is not null) graphics.DrawImageUnscaled(widgetContent, 0, 0);
-            if (glint) GlassPainter.PaintGlints(graphics, window, controls, appearance, local);
+            if (glint)
+            {
+                glints.Prepare(window, controls, local);
+                glints.Paint(graphics, appearance);
+            }
         }
         if (widgetContent is not null) ClipWidgetCorners(box.Size, window.Scale);
         Present(window.Handle);
         lastPointer = local;
         hadGlint = glint;
         previousContent = widgetContent;
+        return true;
+    }
+
+    internal bool PaintControlOnly(ShellWindow window, ShellControl[] controls, Appearance appearance,
+        Point mouse, bool rebuild)
+    {
+        var local = new Point(mouse.X - window.Bounds.Left, mouse.Y - window.Bounds.Top);
+        var clip = Rectangle.Intersect(new Rectangle(Point.Empty, window.Bounds.Size),
+            glints.Prepare(window, controls, local));
+        if (clip.IsEmpty)
+        {
+            ClearControlOnly();
+            return false;
+        }
+        var nextArea = new Rectangle(window.Bounds.Left + clip.Left, window.Bounds.Top + clip.Top, clip.Width, clip.Height);
+        if (!rebuild && controlVisible && controlPointer == local && controlDamage == clip &&
+            area == nextArea && controlAppearance == appearance) return true;
+        area = nextArea;
+        EnsureBitmap(clip.Size);
+        using (var graphics = Graphics.FromImage(frame!))
+        {
+            graphics.Clear(Color.Transparent);
+            graphics.TranslateTransform(-clip.Left, -clip.Top);
+            glints.Paint(graphics, appearance);
+        }
+        Present(window.Handle);
+        controlVisible = true;
+        controlDamage = clip;
+        controlPointer = local;
+        controlAppearance = appearance;
+        return true;
+    }
+
+    internal void ClearControlOnly()
+    {
+        if (!controlVisible && frame is null) return;
+        Hide();
+        controlVisible = false;
+        ReleaseBitmap();
     }
 
     private void PaintTaskbar(ShellWindow window, ShellControl[] controls, Appearance appearance, Point mouse, bool rebuild)
@@ -157,7 +205,7 @@ internal sealed class GlassLayer : NativeWindow, IDisposable
         var local = new Point(mouse.X - area.Left, mouse.Y - area.Top);
         if (!rebuild && lastPointer == local) return;
         var rim = GlassPainter.PointerRimBounds(window, local);
-        var control = GlassPainter.ControlGlintBounds(window, controls, local);
+        var control = glints.Prepare(window, controls, local);
         var affected = Union(rim, control);
         if (!rebuild && affected.IsEmpty && previousTaskbarLight.IsEmpty) return;
 
@@ -171,11 +219,11 @@ internal sealed class GlassLayer : NativeWindow, IDisposable
             else graphics.Clear(Color.Transparent);
         }
         if (taskbarRims is { } source && source.Material.Size == area.Size && !rim.IsEmpty)
-            GlassPainter.PaintRim(frame!, source.Backdrop, window, source.CaptureBounds, mouse, GlassFinish.Pointer, appearance, rim);
+            source.PaintPointer(frame!, mouse, appearance, rim);
         if (!control.IsEmpty)
         {
             using var graphics = Graphics.FromImage(frame!);
-            GlassPainter.PaintGlints(graphics, window, controls, appearance, local);
+            glints.Paint(graphics, appearance);
         }
         Present(window.Handle, rebuild ? null : dirty);
         previousTaskbarLight = affected;
@@ -224,23 +272,6 @@ internal sealed class GlassLayer : NativeWindow, IDisposable
             throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
         if (!IsWindowVisible(Handle)) RaiseAbove(shell);
         return updated;
-    }
-
-    internal void CheckPresentation(IntPtr owner, Rectangle bounds)
-    {
-        var dirty = new Rectangle(0, 0, 12, 12);
-        area = bounds;
-        EnsureBitmap(bounds.Size);
-        Present(owner);
-        ShowWindow(Handle, 0);
-        if (!Present(owner, dirty) || !IsWindowVisible(Handle))
-            throw new InvalidOperationException("Partial presentation did not restore a hidden test window.");
-
-        area = new(bounds.X, bounds.Y, bounds.Width + 16, bounds.Height);
-        EnsureBitmap(area.Size);
-        if (Present(owner, dirty) || !IsWindowVisible(Handle) ||
-            !GetWindowRect(Handle, out var actual) || actual.Right - actual.Left != area.Width)
-            throw new InvalidOperationException("Resizing a layered test window did not use the full-update fallback.");
     }
 
     private void ClipWidgetCorners(Size size, float scale)
@@ -316,6 +347,8 @@ internal sealed class GlassLayer : NativeWindow, IDisposable
         public uint Flags;
         public DirtyRect* Dirty;
     }
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern bool SetWindowDisplayAffinity(IntPtr handle, uint affinity);
     [DllImport("user32.dll")] private static extern bool ShowWindow(IntPtr handle, int command);
     [DllImport("user32.dll")] private static extern bool GetWindowRect(IntPtr handle, out DirtyRect bounds);
     [DllImport("user32.dll", SetLastError = true)] private static extern unsafe bool UpdateLayeredWindowIndirect(

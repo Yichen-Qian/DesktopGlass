@@ -53,21 +53,35 @@ internal static class ShellReader
         public IntPtr Parameter;
     }
 
-    public static List<ShellWindow> VisibleWindows()
+    public static List<ShellWindow> ScanWindows(out ShellWindow? autohideTaskbar, out List<Rectangle> overflowBounds)
     {
         var windows = new List<ShellWindow>();
-        foreach (var handle in TaskbarHandles())
-            if (ReadVisibleTaskbar(handle) is { } taskbar) windows.Add(taskbar);
+        overflowBounds = [];
+        // Count all Explorer taskbars, including hidden ones, when deciding whether auto-hide applies.
+        var taskbars = TaskbarHandles().ToArray();
+        autohideTaskbar = taskbars.Length == 1 ? ReadAutohideTaskbar(taskbars[0]) : null;
+        if (autohideTaskbar is null)
+        {
+            foreach (var handle in taskbars)
+                if (ReadVisibleTaskbar(handle) is { } taskbar) windows.Add(taskbar);
+        }
         foreach (var handle in WindowsOfClass("TopLevelWindowForOverflowXamlIsland"))
         {
             if (!IsVisibleAndUncloaked(handle) ||
-                !string.Equals(ReadProcessName(OwnerProcessId(handle)), "explorer", StringComparison.OrdinalIgnoreCase) ||
-                !GetWindowRect(handle, out var rect)) continue;
+                !string.Equals(ReadProcessName(OwnerProcessId(handle)), "explorer", StringComparison.OrdinalIgnoreCase)) continue;
+            if (!GetWindowRect(handle, out var rect))
+            {
+                overflowBounds.Add(Rectangle.Empty);
+                continue;
+            }
             var native = Rectangle.FromLTRB(rect.Left, rect.Top, rect.Right, rect.Bottom);
+            overflowBounds.Add(native);
             var targets = NativeTargetMap.Read(tray: true);
             if (native.Contains(targets.Bounds) && targets.Controls.Length > 0)
                 windows.Add(new(handle, Surface.Tray, targets.Bounds, Scale(handle), "explorer"));
         }
+        // Keep the shown bounds while Explorer slides the bar. Preserve tray-first ordering.
+        if (autohideTaskbar is not null) windows.Add(autohideTaskbar);
         return windows;
     }
 
@@ -89,12 +103,6 @@ internal static class ShellReader
         if (displayed.Width < box.Width * .85 || displayed.Height < box.Height * .85 ||
             !Exposed(handle, displayed)) return null;
         return new(handle, Surface.Taskbar, displayed, Scale(handle), "explorer");
-    }
-
-    public static ShellWindow? ReadAutohideTaskbar()
-    {
-        var handles = TaskbarHandles().Take(2).ToArray();
-        return handles.Length == 1 ? ReadAutohideTaskbar(handles[0]) : null;
     }
 
     private static ShellWindow? ReadAutohideTaskbar(IntPtr handle)
@@ -182,6 +190,39 @@ internal static class ShellReader
         foreach (var handle in WindowsOfClass(null))
             if (handle != foreground && ReadSystemPanel(handle, connectedPid) is { } panel) return panel;
         return null;
+    }
+
+    // Unlike the host HWND, these UI Automation peers have the actual visible plate bounds.
+    private static readonly Condition flyoutPlateIds = new OrCondition(
+        new PropertyCondition(AutomationElement.AutomationIdProperty, "CalendarCenterGrid"),
+        new PropertyCondition(AutomationElement.AutomationIdProperty, "NotificationCenterGrid"),
+        new PropertyCondition(AutomationElement.AutomationIdProperty, "ControlCenterRegion"),
+        new PropertyCondition(AutomationElement.AutomationIdProperty, "MediaTransportControlsRegion"));
+
+    public static ShellWindow[] ReadFlyoutPlates(ShellWindow? panel, uint owner)
+    {
+        if (panel is null || OwnerProcessId(panel.Handle) != owner ||
+            OwnerProcessId(GetForegroundWindow()) != owner ||
+            !IsVisibleAndUncloaked(panel.Handle)) return [];
+        try
+        {
+            var root = AutomationElement.FromHandle(panel.Handle);
+            var visible = new List<ShellWindow>(2);
+            foreach (AutomationElement element in root.FindAll(TreeScope.Children, flyoutPlateIds))
+            {
+                var value = element.Current;
+                var rect = value.BoundingRectangle;
+                if (value.ProcessId != owner || value.IsOffscreen || rect.IsEmpty ||
+                    !double.IsFinite(rect.Left + rect.Top + rect.Right + rect.Bottom)) continue;
+                var box = Rectangle.FromLTRB((int)Math.Floor(rect.Left), (int)Math.Floor(rect.Top),
+                    (int)Math.Ceiling(rect.Right), (int)Math.Ceiling(rect.Bottom));
+                if (!panel.Bounds.Contains(box)) return [];
+                visible.Add(panel with { Bounds = box });
+            }
+            return visible.OrderBy(window => window.Bounds.Top).ToArray();
+        }
+        catch (Exception e) when (e is ElementNotAvailableException or InvalidOperationException or COMException
+            or System.ComponentModel.Win32Exception or UnauthorizedAccessException) { return []; }
     }
 
     private static ShellWindow? ReadSystemPanel(IntPtr handle, uint connectedPid)

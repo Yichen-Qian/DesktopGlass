@@ -80,7 +80,8 @@ popup_glass::Appearance ReadPopupAppearance(HWND relay, bool popup)
     const auto tint = read(L"DesktopGlass.StartMaterial.PanelTint", L"DesktopGlass.StartMaterial.PopupTint");
     return {1.f - std::clamp(transparency - 1, 0, 100) / 100.f,
         std::clamp(refraction - 1, 0, 100) / 100.f, std::clamp(blur - 1, 0, 30),
-        std::clamp(body - 1, 0, 100), std::clamp(material - 1, 0, 4), text, static_cast<unsigned int>(tint)};
+        std::clamp(body - 1, 0, 100), std::clamp(material - 1, 0, 4), text, static_cast<unsigned int>(tint),
+        !popup && ReadControl(relay, L"DesktopGlass.StartMaterial.SeparateBlurEdge") == 1};
 }
 
 Mode GetMode(HWND relay)

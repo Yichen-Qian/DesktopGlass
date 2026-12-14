@@ -17,7 +17,7 @@ class SurfaceBlur
 
 public:
     ~SurfaceBlur() { Clear(); }
-    bool Apply(winrt::Windows::UI::Xaml::FrameworkElement const& background, int strength, float radius = 0);
+    bool Apply(winrt::Windows::UI::Xaml::FrameworkElement const& background, int strength, float radius = 0, bool separateEdge = false);
     void Clear() noexcept;
 };
 
