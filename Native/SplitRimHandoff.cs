@@ -39,7 +39,14 @@ internal sealed class SplitRimHandoff
         deadline = now + StopTimeoutMs;
     }
 
-    public long RetryAfterExit(long now) => now + (IsStopping ? PlannedRetryMs : UnexpectedExitRetryMs);
+    // An expired geometry is not a renderer failure. Start is still gated by the
+    // controller's live target, geometry stability, ownership and a departed child.
+    public long RetryAfterExit(long now, int exitCode = 0, string reason = "")
+    {
+        if (exitCode == 0 && reason is "dg_reason,claim_missing" or "dg_reason,claim_changed" or "dg_reason,window_rect_changed")
+            return now;
+        return now + (IsStopping ? PlannedRetryMs : UnexpectedExitRetryMs);
+    }
 
     public void Reset()
     {

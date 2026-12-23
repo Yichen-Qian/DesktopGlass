@@ -103,11 +103,14 @@ bool SwitcherBounds(HWND window, xaml::FrameworkElement const& seed, panes::Grid
 struct SwitcherPlateSession
 {
     HWND window{}, attempted{};
+    sub_rim::HostedBinding trial;
+    bool lastGpuRim{};
     winrt::weak_ref<xaml::FrameworkElement> seed;
     winrt::weak_ref<panes::Grid> target;
     xaml::DispatcherTimer timer{nullptr};
     winrt::event_token token{};
     ChromeOverride plateOverride, listOverride, pickerBorder;
+    glass_optics::SurfaceBlur pickerBlur;
     ChromeOverride openingOverride;
     winrt::weak_ref<panes::Grid> openingTarget;
     ULONGLONG openingUntil{};
@@ -376,6 +379,7 @@ struct SwitcherPlateSession
     {
         StopOpeningListWatch();
         StopOpeningWatch();
+        if (openingOverride.applied) pickerBlur.Clear();
         if (openingOverride.applied) RestoreListBacking();
         if (openingOverride.applied) ResetPickerInk();
         try { if (auto plate = openingTarget.get()) openingOverride.Restore(plate); } catch (...) {}
@@ -419,7 +423,7 @@ struct SwitcherPlateSession
                     }
                     const auto relay = shell_host::FindRelay();
                     if (Enabled(relay))
-                        PaintPickerInk(plate, shell_host::ReadPopupAppearance(relay, true), now, false, true);
+                        PaintPickerInk(plate, shell_host::ReadMenuAppearance(relay, shell_host::MenuGroup::Picker), now, false, true);
                 }
             }
             else
@@ -443,6 +447,8 @@ struct SwitcherPlateSession
         const auto xamlRoot = root.XamlRoot();
         if (!xamlRoot || plate.XamlRoot() != xamlRoot)
             return;
+        if (const auto relay = shell_host::FindRelay())
+            pickerBlur.PrimeMenu(plate, shell_host::ReadMenuAppearance(relay, shell_host::MenuGroup::Picker).blur, material_protocol::PanelRadius);
         constexpr auto fill = glass_optics::ClearHitFill;
         openingUntil = now + 260;
         openingTarget = winrt::make_weak(plate);
@@ -484,7 +490,8 @@ struct SwitcherPlateSession
 
     void ReleasePlate() noexcept
     {
-        ReleaseOpeningPlate();
+        pickerBlur.Clear();
+        trial.Clear(); lastGpuRim = false; ReleaseOpeningPlate();
         ResetPickerInk();
         RestoreListBacking();
         if (const auto plate = target.get())
@@ -504,6 +511,7 @@ struct SwitcherPlateSession
 
     void Stop() noexcept
     {
+        glass_optics::StopAuxiliaryGlints();
         try
         {
             if (auto running = std::exchange(timer, nullptr))
@@ -530,6 +538,10 @@ struct SwitcherPlateSession
                 return;
             }
             const auto relay = shell_host::FindRelay();
+            // Only discover controls on this timer. Motion between scans is
+            // dispatched by CompositionTarget, including on a static backdrop.
+            glass_optics::AuxiliaryGlintPass pass(shell_host::ReadControl(relay,
+                L"DesktopGlass.StartMaterial.MotionRate"));
             const bool enabled = Enabled(relay);
             const auto visible = IsWindowVisible(window);
             if (!enabled || (!visible && wasVisible) || (!target.get() && now >= deadline))
@@ -562,17 +574,20 @@ struct SwitcherPlateSession
                 // Do not bind a backdrop image until the window and XAML geometry agree.
                 // Native close can collapse the XAML geometry before hiding
                 // the HWND. Keep the last image without sampling or repainting.
+                trial.Clear();
                 if (prior && !HoldPickerForClosing(prior, now)) Stop();
                 return;
             }
             closingSince = 0;
             if (prior && prior != plate) { Stop(); return; }
-            const auto appearance = shell_host::ReadPopupAppearance(relay, true);
+            const auto appearance = shell_host::ReadMenuAppearance(relay, shell_host::MenuGroup::Picker);
+            pickerBlur.Apply(plate, appearance.blur, material_protocol::PanelRadius, true);
             const auto dark = plate.ActualTheme() == xaml::ElementTheme::Dark;
             const auto alpha = static_cast<unsigned int>(std::lround(appearance.bodyOpacity * 2.55f));
             const auto body = alpha ? PanelBodyColor(appearance, dark, true) | (alpha << 24) : glass_optics::ClearHitFill;
             const glass_optics::Settings settings{appearance.opacity, appearance.refraction,
                 static_cast<float>(appearance.blur), appearance.tint, body};
+            const auto gpuRim = trial.Update(relay, window, bounds, sub_rim::Role::Pinyin,pickerBlur.RimPlane(plate));
             const auto moved = !EqualRect(&bounds, &lastBounds);
             const auto updateSample = moved || now >= nextCapture || !backdrop.Contains(bounds);
             if (updateSample)
@@ -590,10 +605,9 @@ struct SwitcherPlateSession
             // Before that, keep the shared taskbar tone instead of guessing from the rim.
             if (prior && updateSample)
                 pickerBrightness = MixBodyBrightness(PopupRimBrightness(backdrop, bounds, scale), body, body >> 24);
-            POINT pointer{};
-            GetCursorPos(&pointer);
+            auto pointer = glass_optics::GlintPoint();
             const auto owned = prior && plate.ReadLocalValue(plateOverride.property) == plateOverride.applied;
-            if (owned && !updateSample && lastSettings == settings && EqualRect(&bounds, &lastBounds) &&
+            if (owned && !updateSample && gpuRim == lastGpuRim && lastSettings == settings && EqualRect(&bounds, &lastBounds) &&
                 pointer.x == lastPointer.x && pointer.y == lastPointer.y && now - boundAt >= 420)
             {
                 ClearListBacking(plate);
@@ -603,7 +617,7 @@ struct SwitcherPlateSession
             }
             if (!optics) optics = std::make_unique<glass_optics::Frame>();
             if (!optics->Render(bounds, scale, material_protocol::PanelRadius * scale, pointer,
-                    glass_optics::Finish::Tracking, settings, backdrop, true))
+                    gpuRim ? glass_optics::Finish::PointerOnly : glass_optics::Finish::Tracking, settings, backdrop, true))
             {
                 if (prior && moved) Stop();
                 return;
@@ -619,6 +633,7 @@ struct SwitcherPlateSession
             }
             if (image.ImageSource() != optics->Bitmap()) image.ImageSource(optics->Bitmap());
             BindPickerGlass(plate);
+            pickerBlur.AboveBlur(image);
             SuppressPickerNativeBorder(plate);
             ClearListBacking(plate);
             if (!prior) nextPickerInk = 0;
@@ -627,6 +642,7 @@ struct SwitcherPlateSession
             lastBounds = bounds;
             lastPointer = pointer;
             lastSettings = settings;
+            lastGpuRim = gpuRim;
         } catch (...) { Stop(); }
     }
 

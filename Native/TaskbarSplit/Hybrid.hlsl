@@ -1,28 +1,23 @@
-Texture2D<float4> liveStrip : register(t1);
-cbuffer Hybrid : register(b1) { int2 liveOrigin; int2 liveSize; float fadeFrom; float fadeTo; int mode; int unused; };
-
-Texture2D<float4> backdrop : register(t0);
+Texture2D<float4> liveStrip : register(t0);
 cbuffer Params : register(b0) { int2 panelSize; int2 sourceSize; int2 origin; float scale; float radius; float opacity; float refraction; float blur; uint tint; };
 float4 VS(uint id: SV_VertexID): SV_POSITION {
     return float4(id == 1 ? 3 : -1, id == 2 ? -3 : 1, 0, 1);
 }
 float linearize(float x) { return x <= .04045 ? x/12.92 : pow((x+.055)/1.055,2.4); }
 float encoded(float x) { x=round(saturate(x)*4096)/4096; return x <= .0031308 ? x*12.92 : 1.055*pow(x,1/2.4)-.055; }
-float tap(int2 p,int ch,float w) {
+// The live capture ends immediately above the taskbar. Clamp any outlying
+// tap to that edge instead of blending the texture saved at first reveal.
+float tap(int2 p,int ch) {
     int2 q=clamp(p,0,sourceSize-1);
-    float old=linearize(backdrop.Load(int3(q,0))[ch]);
-    int2 s=q-liveOrigin;
-    if(w<=0 || any(s<0) || any(s>=liveSize))return old;
-    float fresh=linearize(liveStrip.Load(int3(s,0))[ch]);
-    return lerp(old,fresh,w);
+    return linearize(liveStrip.Load(int3(q,0))[ch]);
 }
-float sampleLinear(float2 p,int ch,float w) {
+float sampleLinear(float2 p,int ch) {
     int2 a=int2(floor(p)); float2 f=p-a;
-    return lerp(lerp(tap(a,ch,w),tap(a+int2(1,0),ch,w),f.x),lerp(tap(a+int2(0,1),ch,w),tap(a+1,ch,w),f.x),f.y);
+    return lerp(lerp(tap(a,ch),tap(a+int2(1,0),ch),f.x),lerp(tap(a+int2(0,1),ch),tap(a+1,ch),f.x),f.y);
 }
 float bell(float v,float peak,float s) { float a=(v-peak)/s; return exp(-.5*a*a); }
 float taper(float v,float peak,float spread) { float a=max(0,1-abs(v-peak)/spread); return a*a; }
-float4 originalOptics(float4 pos,float w) {
+float4 PS(float4 pos : SV_POSITION) : SV_TARGET {
     float2 halfSize=.5*panelSize;
     float2 local=pos.xy-halfSize;
     float2 q=abs(local)-halfSize+radius;
@@ -60,23 +55,12 @@ float4 originalOptics(float4 pos,float w) {
     float3 outRgb;
     [unroll] for(int ch=0;ch<3;ch++) {
         float2 refractionPoint=p+n*(depth+1.5*scale+bevel*refraction*band0*(1.22+.60*curvature+(ch-1)*.106));
-        float col=sampleLinear(refractionPoint,ch,w);
-        if(blur>0) col=(col+sampleLinear(refractionPoint-tangent,ch,w)+sampleLinear(refractionPoint+tangent,ch,w))/3;
-        col=lerp(col,sampleLinear(reflection,ch,w),reflected);
+        float col=sampleLinear(refractionPoint,ch);
+        if(blur>0) col=(col+sampleLinear(refractionPoint-tangent,ch)+sampleLinear(refractionPoint+tangent,ch))/3;
+        col=lerp(col,sampleLinear(reflection,ch),reflected);
         if(tint>>24) col=lerp(col,linearize(((tint>>((2-ch)*8))&255)/255.0),.24);
         col*=1-side;
         outRgb[ch]=coverage*a*encoded(lerp(col,.98,spec));
     }
     return lerp(decorative,float4(outRgb,coverage*a),opticalWeight);
-}
-
-float4 PS(float4 pos : SV_POSITION) : SV_TARGET {
-    float topWeight=0;
-    if(pos.y>=8.0*scale)return originalOptics(pos,0);
-    if(mode==1)topWeight=pos.y<fadeTo?1:0;
-    if(mode!=2)return originalOptics(pos,topWeight);
-    topWeight=1-smoothstep(fadeFrom,fadeTo,pos.y);
-    if(topWeight<=0)return originalOptics(pos,0);
-    if(topWeight>=1)return originalOptics(pos,1);
-    return lerp(originalOptics(pos,0),originalOptics(pos,1),topWeight);
 }

@@ -9,7 +9,7 @@ public:
     GlassFrameReader(GlassFrameReader const&) = delete;
     GlassFrameReader& operator=(GlassFrameReader const&) = delete;
     ~GlassFrameReader() { Close(); }
-    void Read();
+    void Read(bool inset=false);
     void Close() noexcept;
     glass_optics::Backdrop const& Backdrop() const noexcept { return backdrop; }
     LONG Sequence() const noexcept { return lastGlassSequence; }

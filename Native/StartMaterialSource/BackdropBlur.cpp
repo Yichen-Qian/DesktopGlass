@@ -17,6 +17,7 @@ namespace effects = winrt::Windows::Graphics::Effects;
 namespace abi = ABI::Windows::Graphics::Effects;
 using xaml::Hosting::ElementCompositionPreview;
 using winrt::Windows::Foundation::PropertyValue;
+#include "BackdropReceiver.h"
 
 namespace {
 
@@ -67,44 +68,191 @@ struct GaussianBlur : winrt::implements<GaussianBlur, effects::IGraphicsEffect,
 
 namespace glass_optics {
 
-void SurfaceBlur::Clear() noexcept
+void SurfaceBlur::SetLayerOpacity(float opacity) noexcept
 {
     try
     {
-        const auto host = underlay ? underlay.as<xaml::FrameworkElement>() : owner.get();
+        // This container holds only our own blur and optical face. Never
+        // attenuate the native text, focus rectangle or hit area.
+        if (face && underlay && underlay.Opacity() != opacity) underlay.Opacity(opacity);
+    }
+    catch (...) {}
+}
+
+void SurfaceBlur::AboveBlur(xaml::Media::ImageBrush const& image) noexcept
+{
+    if (!face || !visual || !image) return;
+    try
+    {
+        if (!front)
+        {
+            front = xaml::Media::ImageBrush();
+            front.Stretch(xaml::Media::Stretch::Fill);
+            face.Background(front);
+        }
+        if (front.ImageSource() != image.ImageSource()) front.ImageSource(image.ImageSource());
+        if (original != image)
+        {
+            if (original) original.Opacity(1);
+            original = image;
+            // Only our own brush. Retain the existing binding and original hit area.
+            original.Opacity(0);
+        }
+    }
+    catch (...) { Clear(); }
+}
+
+void SurfaceBlur::CancelLayout() noexcept
+{
+    remaining.reset();
+    layout.revoke();
+}
+
+// A presenter can be identified before its template or its first measured size exists.
+// Retry at layout completion on that same XAML thread, independently of the glass image.
+void SurfaceBlur::PrimeMenu(xaml::FrameworkElement const& item, int strength, float radius) noexcept
+{
+    CancelLayout();
+    try
+    {
+        if (Apply(item, strength, radius, true) || strength <= 0 || !item) return;
+        remaining = std::make_shared<int>(4);
+        layout = item.LayoutUpdated(winrt::auto_revoke,
+            [this, guard = std::weak_ptr<int>(remaining), target = winrt::make_weak(item),
+             deadline = GetTickCount64() + 240, strength, radius](auto const&, auto const&) noexcept
+        {
+            const auto left = guard.lock();
+            if (!left) return;
+            try
+            {
+                const auto plate = target.get();
+                if (plate && GetTickCount64() < deadline)
+                {
+                    if ((plate.ActualWidth() <= 0 || plate.ActualHeight() <= 0) && --*left > 0) return;
+                    CancelLayout();
+                    Apply(plate, strength, radius, true);
+                    return;
+                }
+            }
+            catch (...) {}
+            CancelLayout();
+        });
+    }
+    catch (...) { CancelLayout(); }
+}
+
+void SurfaceBlur::Clear() noexcept
+{
+    receiver.reset();
+    quickSizeLifetime.reset();
+    quickSizeChanged.revoke();
+    CancelLayout();
+    try { if (original) original.Opacity(1); } catch (...) {}
+    original = nullptr;
+    front = nullptr;
+    face = nullptr;
+    try
+    {
+        const auto host = blurHost ? blurHost.as<xaml::FrameworkElement>() : underlay ? underlay.as<xaml::FrameworkElement>() : owner.get();
         if (visual && host && ElementCompositionPreview::GetElementChildVisual(host) == visual)
             ElementCompositionPreview::SetElementChildVisual(host, nullptr);
-        if (underlay)
+    }
+    catch (...) {}
+    // GetParent may already be null during teardown or before first layout.
+    // Remove only the exact child we inserted, even if detaching the visual failed.
+    try
+    {
+        if (auto parent = slotParent.get(); parent && underlay)
         {
-            const auto parent = xaml::Media::VisualTreeHelper::GetParent(underlay);
-            if (auto panel = parent.try_as<xaml::Controls::Panel>())
-            {
-                uint32_t index = 0;
-                if (panel.Children().IndexOf(underlay, index)) panel.Children().RemoveAt(index);
-            }
+            uint32_t index = 0;
+            if (parent.Children().IndexOf(underlay, index)) parent.Children().RemoveAt(index);
         }
     }
     catch (...) {}
+    slotParent = {};
     owner = {};
     visual = nullptr;
     brush = nullptr;
     outline = nullptr;
+    blurHost = nullptr;
     underlay = nullptr;
     pixels = 0;
 }
 
-bool SurfaceBlur::Apply(xaml::FrameworkElement const& background, int strength, float radius, bool separateEdge)
+void SurfaceBlur::SyncGeometry(xaml::FrameworkElement const& background,
+    xaml::FrameworkElement const& host, bool inside, float width, float height, float radius)
+{
+    if (outline)
+    {
+        // A just-inserted child may not have an arranged transform yet.
+        // A direct full-grid slot already shares the plate's local origin.
+        const auto direct = inside && slotParent.get() == background;
+        const auto offset = direct ? winrt::Windows::Foundation::Point{0,0} :
+            background.TransformToVisual(host).TransformPoint({0,0});
+        const auto geometry = BlurPlateGeometry(width, height, radius);
+        const winrt::Windows::Foundation::Numerics::float3 point{
+            offset.X, offset.Y, 0.f};
+        const winrt::Windows::Foundation::Numerics::float2 size{geometry.width, geometry.height},
+            corners{geometry.radius, geometry.radius};
+        if (face)
+        {
+            if (face.Width() != width) face.Width(width);
+            if (face.Height() != height) face.Height(height);
+            if (xaml::Controls::Canvas::GetLeft(face) != offset.X) xaml::Controls::Canvas::SetLeft(face, offset.X);
+            if (xaml::Controls::Canvas::GetTop(face) != offset.Y) xaml::Controls::Canvas::SetTop(face, offset.Y);
+        }
+        if (visual.Offset() != point) {
+            visual.Offset(point);
+        }
+        if (visual.Size() != size) {
+            visual.Size(size); outline.Size(size);
+        }
+        if (outline.CornerRadius() != corners) outline.CornerRadius(corners);
+    }
+}
+
+bool SurfaceBlur::Apply(xaml::FrameworkElement const& background, int strength, float radius, bool inside)
 {
     if (strength <= 0 || !background) { Clear(); return false; }
-    if (owner.get() != background) Clear();
     try
     {
+        const bool quickPlate = background.Name() == L"ControlCenterRegion";
+        if (owner.get() != background) Clear();
+        if (radius > 0 && !underlay && (background.ActualWidth() <= 0 || background.ActualHeight() <= 0))
+            return false;
+        if (inside) CancelLayout();
         if (radius > 0)
         {
-            auto parent = xaml::Media::VisualTreeHelper::GetParent(background).try_as<xaml::Controls::Panel>();
+            using namespace xaml::Controls;
+            using Tree = xaml::Media::VisualTreeHelper;
+            Panel parent{nullptr};
             uint32_t index = 0;
-            if (!parent || !parent.Children().IndexOf(background, index)) return false;
-            if (underlay && xaml::Media::VisualTreeHelper::GetParent(underlay) != parent) Clear();
+            if (inside)
+            {
+                // A windowed popup's outer PopupRoot is not the content of its HWND.
+                // Only follow the template's single-child path to its layout grid.
+                xaml::DependencyObject root = background;
+                for (int i = 0; i <= 5; ++i)
+                {
+                    if (auto grid = root.try_as<Grid>()) { parent = grid; break; }
+                    if (auto border = root.try_as<Border>(); border && border.Child())
+                    {
+                        root = border.Child();
+                        continue;
+                    }
+                    if (Tree::GetChildrenCount(root) != 1) { Clear(); return false; }
+                    root = Tree::GetChild(root, 0);
+                }
+                if (!parent) { Clear(); return false; }
+            }
+            else
+            {
+                parent = Tree::GetParent(background).try_as<Panel>();
+                if (!parent || !parent.Children().IndexOf(background, index)) { Clear(); return false; }
+            }
+            uint32_t existing = 0;
+            if (underlay && (slotParent.get() != parent || !parent.Children().IndexOf(underlay, existing) ||
+                inside != static_cast<bool>(face))) Clear();
             if (!underlay)
             {
                 underlay = xaml::Controls::Canvas();
@@ -114,19 +262,31 @@ bool SurfaceBlur::Apply(xaml::FrameworkElement const& background, int strength, 
                     xaml::Controls::Grid::SetRowSpan(underlay, std::max(1, static_cast<int>(grid.RowDefinitions().Size())));
                     xaml::Controls::Grid::SetColumnSpan(underlay, std::max(1, static_cast<int>(grid.ColumnDefinitions().Size())));
                 }
-                xaml::Controls::Canvas::SetZIndex(underlay, xaml::Controls::Canvas::GetZIndex(background));
+                // A child of the moving plate must stay behind its controls,
+                // irrespective of the plate's Z order amongst its siblings.
+                xaml::Controls::Canvas::SetZIndex(underlay,
+                    inside && parent == background ? -1 : xaml::Controls::Canvas::GetZIndex(background));
+                if (inside)
+                {
+                    blurHost = Canvas();
+                    face = Border();
+                    underlay.Children().Append(blurHost);
+                    underlay.Children().Append(face);
+                }
+                slotParent = winrt::make_weak(parent);
                 parent.Children().InsertAt(index, underlay);
             }
         }
-        const auto host = underlay ? underlay.as<xaml::FrameworkElement>() : background;
+        const auto host = blurHost ? blurHost.as<xaml::FrameworkElement>() : underlay ? underlay.as<xaml::FrameworkElement>() : background;
         const auto attached = ElementCompositionPreview::GetElementChildVisual(host);
-        if (attached && attached != visual) return false;
+        if (attached && attached != visual) { Clear(); return false; }
         if (!visual || !attached)
         {
             const auto compositor = ElementCompositionPreview::GetElementVisual(host).Compositor();
             const auto source = comp::CompositionEffectSourceParameter(L"Backdrop");
             const auto graph = winrt::make<GaussianBlur>(source);
             const auto properties = winrt::single_threaded_vector<winrt::hstring>({L"GlassBlur.Radius"});
+            receiver.reset();
             brush = compositor.CreateEffectFactory(graph, properties).CreateBrush();
             brush.SetSourceParameter(L"Backdrop", compositor.CreateBackdropBrush());
             visual = compositor.CreateSpriteVisual();
@@ -142,19 +302,31 @@ bool SurfaceBlur::Apply(xaml::FrameworkElement const& background, int strength, 
             owner = winrt::make_weak(background);
             pixels = 0;
         }
-        if (outline)
+        SyncGeometry(background, host, inside, static_cast<float>(background.ActualWidth()),
+            static_cast<float>(background.ActualHeight()), radius);
+        if (quickPlate && inside && outline && !quickSizeLifetime)
         {
-            const auto offset = background.TransformToVisual(host).TransformPoint({0,0});
-            const auto width = static_cast<float>(background.ActualWidth());
-            const auto height = static_cast<float>(background.ActualHeight());
-            const auto geometry = BlurInsetGeometry(width, height, radius, separateEdge);
-            const winrt::Windows::Foundation::Numerics::float3 point{
-                offset.X + geometry.inset, offset.Y + geometry.inset, 0.f};
-            const winrt::Windows::Foundation::Numerics::float2 size{geometry.width, geometry.height},
-                corners{geometry.radius, geometry.radius};
-            if (visual.Offset() != point) visual.Offset(point);
-            if (visual.Size() != size) { visual.Size(size); outline.Size(size); }
-            if (outline.CornerRadius() != corners) outline.CornerRadius(corners);
+            // The Quick Settings template can create a one-DIP plate before
+            // its first full arrange. Resize the existing blur on that same
+            // layout event instead of waiting for the next material poll.
+            auto lifetime = std::make_shared<int>(0);
+            quickSizeChanged = background.SizeChanged(winrt::auto_revoke,
+                [self = this, guard = std::weak_ptr<int>(lifetime), target = winrt::make_weak(background), radius]
+                (auto const&, xaml::SizeChangedEventArgs const& args) noexcept
+            {
+                if (guard.expired()) return;
+                try
+                {
+                    const auto plate = target.get();
+                    const auto size = args.NewSize();
+                    if (!plate || self->owner.get() != plate || !self->blurHost ||
+                        !self->visual || !self->outline || size.Width <= 0.f || size.Height <= 0.f) return;
+                    self->SyncGeometry(plate, self->blurHost.as<xaml::FrameworkElement>(), true,
+                        size.Width, size.Height, radius);
+                }
+                catch (...) {}
+            });
+            quickSizeLifetime = std::move(lifetime);
         }
         if (pixels != strength)
         {

@@ -9,6 +9,12 @@ internal sealed class ShellHostConnection(ShellArea area, string packageFamily, 
     private const string VersionedComponentPrefix = "DesktopGlass.StartMaterial.v";
     private bool taskbar => area == ShellArea.Taskbar;
     private uint attemptedPid;
+    private volatile uint verifiedPanelPid;
+    // Shell can have a valid process before its first XAML island exists.
+    // This is only an activation hint, never permission to attach a DLL.
+    public uint VerifiedPanelPid => verifiedPanelPid;
+    internal static bool VisibleOpening(ShellArea area, uint pid) =>
+        pid != 0 && area is ShellArea.Start or ShellArea.Search or ShellArea.Flyouts;
     private bool attemptedVisibleOpeningHost;
     private long nextConnectionAttempt;
 
@@ -20,16 +26,25 @@ internal sealed class ShellHostConnection(ShellArea area, string packageFamily, 
         _ => ShellReader.ReadVisibleStart()
     };
 
+    private string? lastStatus;
+    private void Report(string status)
+    {
+        if (lastStatus == status) return;
+        lastStatus = status;
+        FrameDiagnostics.Connection(area, attemptedPid, status);
+    }
+
     public async Task<Process?> ConnectVisiblePanel()
     {
         var panel = ReadPanel();
         var visiblePid = panel is not null ? ShellReader.OwnerProcessId(panel.Handle) : 0;
         var pid = ResolveHostPid(area, visiblePid, FindRunningPanelHost);
         var now = Environment.TickCount64;
-        var visibleOpeningHost = (area is ShellArea.Start or ShellArea.Search) && visiblePid != 0;
+        var visibleOpeningHost = VisibleOpening(area, visiblePid);
         if (!ShouldAttempt(pid, attemptedPid, now, nextConnectionAttempt, visibleOpeningHost, attemptedVisibleOpeningHost))
             return null;
         attemptedVisibleOpeningHost = visibleOpeningHost;
+        verifiedPanelPid = 0;
         attemptedPid = pid;
         nextConnectionAttempt = now + 5000;
         Process? start = null;
@@ -43,6 +58,7 @@ internal sealed class ShellHostConnection(ShellArea area, string packageFamily, 
             if (start.SessionId != current.SessionId || !SamePath(start.MainModule?.FileName, expected))
                 return null;
 
+            if (area == ShellArea.Flyouts) verifiedPanelPid = pid;
             if (NativeMaterial.Provision(packageFamily) is not { } path) return null;
             var loaded = FindComponent(start, path);
             if (!loaded)
@@ -74,6 +90,7 @@ internal sealed class ShellHostConnection(ShellArea area, string packageFamily, 
             or InvalidOperationException or COMException or ArgumentException or DllNotFoundException
             or EntryPointNotFoundException or BadImageFormatException)
         {
+            Report(error.Message);
             Trace.TraceWarning($"Start menu material: {error.Message}");
             return null;
         }
@@ -126,6 +143,8 @@ internal sealed class ShellHostConnection(ShellArea area, string packageFamily, 
                 if (!IsExpectedComponent(module.ModuleName, module.FileName, NativeMaterial.ComponentName, path) ||
                     !NativeMaterial.HasExpectedImage(module.FileName))
                     throw new InvalidOperationException("An incompatible DesktopGlass Start component version is already loaded.");
+                if (foundCurrent) throw new InvalidOperationException("Multiple material components in host.");
+                Report(SamePath(module.FileName, path) ? "当前组件" : "已驻留同版本同摘要组件");
                 foundCurrent = true;
             }
         }
@@ -138,7 +157,22 @@ internal sealed class ShellHostConnection(ShellArea area, string packageFamily, 
 
     internal static bool IsExpectedComponent(string? moduleName, string? modulePath, string expectedName, string expectedPath) =>
         IsVersionedComponentName(moduleName) &&
-        string.Equals(moduleName, expectedName, StringComparison.OrdinalIgnoreCase) && SamePath(modulePath, expectedPath);
+        string.Equals(moduleName, expectedName, StringComparison.OrdinalIgnoreCase) &&
+        (SamePath(modulePath, expectedPath) || SameContentAddress(modulePath, expectedPath, expectedName));
+
+    // Only classify an already resident component. FindComponent additionally hashes
+    // its file against the embedded image. New connections always use Provision().
+    private static bool SameContentAddress(string? loaded, string expected, string name)
+    {
+        if (loaded is null || !Path.IsPathFullyQualified(loaded) || !Path.IsPathFullyQualified(expected)) return false;
+        var a = new FileInfo(loaded);
+        var b = new FileInfo(expected);
+        return SamePath(a.Name, name) && SamePath(b.Name, name) &&
+            b.Directory is { Name.Length: 64 } digest && digest.Name.All(Uri.IsHexDigit) &&
+            SamePath(b.Directory.Parent?.Name, "Material") && SamePath(a.Directory?.Name, digest.Name) &&
+            SamePath(a.Directory?.Parent?.Name, "Material") &&
+            !new Uri(a.FullName).IsUnc;
+    }
 
     private static bool SamePath(string? first, string second) =>
         string.Equals(first, second, StringComparison.OrdinalIgnoreCase);

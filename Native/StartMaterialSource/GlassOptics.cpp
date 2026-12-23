@@ -86,7 +86,8 @@ bool Backdrop::Read(void const* data, size_t length)
 bool Backdrop::CaptureSmallRegion(RECT region)
 {
     const auto width = region.right - region.left, height = region.bottom - region.top;
-    if (width < 32 || width > 900 || height < 32 || height > 1200) return false;
+    if (width < material_protocol::MinFrameDimension || width > material_protocol::MaxFrameDimension ||
+        height < material_protocol::MinFrameDimension || height > material_protocol::MaxFrameDimension) return false;
     const auto bytes = 4ull * width * height;
     // Reserve before acquiring GDI handles; publish only after a successful copy.
     pixels.reserve(bytes);
@@ -259,7 +260,7 @@ bool RenderPixels(unsigned char* target, int stride, RECT bounds, float scale, f
                 .16f * taper(across, .79f, .25f) * bottom * bottom;
             const auto dx = x - mouseX;
             const auto distance = (dx * dx + dy * dy) / (reach * reach);
-            const auto pointerLight = finish == Finish::Tracking && distance < 1.f ?
+            const auto pointerLight = (finish == Finish::Tracking || finish == Finish::PointerOnly) && distance < 1.f ?
                 .78f * (1 - distance) * (1 - distance) : 0.f;
             float lip, innerReflection;
             if (qx <= 0.f && qy >= qx)
@@ -279,8 +280,20 @@ bool RenderPixels(unsigned char* target, int stride, RECT bounds, float scale, f
                 lip = bell(depth / scale, .7f, .68f);
                 innerReflection = shoulder * bell(depth / scale, 2.6f, 1.25f);
             }
+            const auto pointerSpec = (lip + .40f * innerReflection) * pointerLight;
+            if (finish == Finish::PointerOnly)
+            {
+                // The scheduled GPU rim owns all backdrop-dependent color, including reflection at zero refraction.
+                const auto light = std::min(.92f, pointerSpec * strength) * highlightMix;
+                const auto fill = 1.f - light;
+                target[offset + 3] = static_cast<unsigned char>(std::lround(255 * coverage * (light + bodyAlpha * fill)));
+                for (int channel = 0; channel < 3; ++channel)
+                    target[offset + channel] = static_cast<unsigned char>(std::lround(coverage *
+                        (encoded[std::lround(.98f * 4096)] * light + body[channel] * fill)));
+                continue;
+            }
             const auto specular = finish == Finish::Lens ? 0.f : std::min(.92f,
-                ((lip + .14f * innerReflection) * key + (lip + .40f * innerReflection) * pointerLight) * strength) * highlightMix;
+                ((lip + .14f * innerReflection) * key + pointerSpec) * strength) * highlightMix;
             const auto lens = std::clamp((bevel * (2.35f + curvature * .95f) +
                 .28f * shoulder) * settings.refraction, 0.f, 1.f);
             const auto reflected = (bevel + .17f * shoulder) * (.13f + .22f * curvature) * strength;

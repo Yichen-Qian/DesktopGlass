@@ -49,17 +49,38 @@ Copy-Item -LiteralPath $source -Destination (Join-Path $build 'MaterialSource') 
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'TaskbarGpu') -Destination (Join-Path $build 'TaskbarGpu') -Recurse
 $splitSource = Join-Path $PSScriptRoot 'TaskbarSplit'
 $splitStage = [IO.Directory]::CreateDirectory((Join-Path $build 'TaskbarSplit'))
-foreach ($name in 'LiveRim.cpp','TaskbarSourceMask.h','RatePolicy.h','PanelAppearance.h','PanelRim.h','Hybrid.hlsl','PanelOptics.hlsl') {
+foreach ($name in 'LiveRim.cpp','BackdropFeed.cpp','BackdropFeed.h','TaskbarSourceMask.h','RatePolicy.h','FixedRim.h','PanelAppearance.h','PanelRim.h','Hybrid.hlsl','PanelOptics.hlsl') {
     Copy-Item -LiteralPath (Join-Path $splitSource $name) -Destination $splitStage.FullName
 }
+Copy-Item -LiteralPath (Join-Path $source 'SubsurfaceRimTrial.h') -Destination $splitStage.FullName
+Copy-Item -LiteralPath (Join-Path $source 'BackdropLink.h') -Destination $splitStage.FullName
 $splitExe = Join-Path $splitStage.FullName 'DesktopGlass.SplitRim.exe'
 Push-Location -LiteralPath $splitStage.FullName
 try {
-    & cl.exe /nologo /std:c++20 /utf-8 /EHsc /O2 /MT /DNOMINMAX LiveRim.cpp user32.lib gdi32.lib dxgi.lib d3d11.lib d3dcompiler.lib dcomp.lib dwmapi.lib /link /OUT:DesktopGlass.SplitRim.exe /Brepro
+    $fxc = Get-Command fxc.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    $fxcPath = if ($fxc) { $fxc.Source } elseif ($env:WindowsSdkVerBinPath) {
+        Join-Path $env:WindowsSdkVerBinPath 'x64\fxc.exe'
+    }
+    if (!$fxcPath -or !(Test-Path -LiteralPath $fxcPath -PathType Leaf)) {
+        throw 'Windows SDK shader compiler (fxc.exe) is required.'
+    }
+    # Emit bytecode headers into this isolated build, not the source tree or installed payload.
+    function Build-RimShaders([string]$Prefix, [string]$Source, [string[]]$Defines = @()) {
+        foreach ($kind in 'Vs','Ps') {
+            $symbol = $Prefix + $kind
+            & $fxcPath /nologo /O3 @Defines /T ($kind.ToLowerInvariant() + '_5_0') /E ($kind.ToUpperInvariant()) /Fh "$symbol.generated.h" /Vn $symbol $Source
+            if ($LASTEXITCODE -ne 0) { throw "$symbol shader build failed." }
+        }
+    }
+    Build-RimShaders Taskbar Hybrid.hlsl
+    Build-RimShaders Panel PanelOptics.hlsl @('/D','DG_PANEL=1')
+    & cl.exe /nologo /std:c++20 /utf-8 /EHsc /O2 /MT /DNOMINMAX LiveRim.cpp BackdropFeed.cpp windowsapp.lib user32.lib gdi32.lib dxgi.lib d3d11.lib d3dcompiler.lib dcomp.lib dwmapi.lib /link /OUT:DesktopGlass.SplitRim.exe /Brepro
     if ($LASTEXITCODE -ne 0 -or !(Test-Path -LiteralPath $splitExe -PathType Leaf)) { throw 'Split rim build failed.' }
     if ($Verify) {
         & $splitExe --self-test
         if ($LASTEXITCODE -ne 0) { throw 'Split rim schedule test failed.' }
+        & $splitExe --verify-rim-shaders
+        if ($LASTEXITCODE -ne 0) { throw 'Embedded rim shader test failed.' }
     }
 } finally { Pop-Location }
 @"
@@ -80,7 +101,7 @@ $compileArgs = @('/nologo','/std:c++20','/utf-8','/EHsc','/O2','/MT','/LD','/DNO
     '/I.',
     'MaterialSource\ShellHost.cpp','MaterialSource\GlassFrameReader.cpp','MaterialSource\StartXamlTree.cpp',
     'MaterialSource\StartMaterial.cpp','MaterialSource\GlassOptics.cpp','MaterialSource\StartGlint.cpp',
-    'MaterialSource\SearchGlass.cpp','MaterialSource\BackdropBlur.cpp','MaterialSource\PopupGlass.cpp',
+    'MaterialSource\SearchGlass.cpp','MaterialSource\SearchMenuRim.cpp','MaterialSource\BackdropBlur.cpp','MaterialSource\PopupGlass.cpp',
     'windowsapp.lib','user32.lib','gdi32.lib','dwmapi.lib','/link',
     '/DEF:MaterialSource\StartMaterial.def',"/OUT:$component",'/Brepro')
 $gpu = Join-Path $build "DesktopGlass.GpuTaskbar.dll"
@@ -101,6 +122,12 @@ try {
         throw "Taskbar GPU build failed ($LASTEXITCODE)."
     }
     if ($Verify) {
+        $blurSource = Join-Path (Split-Path -Parent $PSScriptRoot) 'Tests\BlurInsetGeometryTests.cpp'
+        & cl.exe /nologo /std:c++20 /EHsc /O2 /MT /DNOMINMAX $blurSource /Fe:BlurInsetGeometryTests.exe
+        if ($LASTEXITCODE -ne 0) { throw 'Blur coverage tests could not build' }
+        & .\BlurInsetGeometryTests.exe
+        if ($LASTEXITCODE -ne 0) { throw 'Blur coverage regression' }
+        Write-Output 'Full plate blur coverage and rounded clipping: OK'
         $testSource = Join-Path (Split-Path -Parent $PSScriptRoot) 'Tests\NativeMaterialTests.cpp'
         & cl.exe /nologo /std:c++20 /EHsc /O2 /MT /DNOMINMAX "/I$build" "/I$source" $testSource GlassOptics.obj windowsapp.lib user32.lib gdi32.lib /Fe:NativeMaterialTests.exe
         if ($LASTEXITCODE -ne 0) { throw "Native material test build failed ($LASTEXITCODE)." }

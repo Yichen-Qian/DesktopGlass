@@ -2,11 +2,31 @@
 class QuickSettingsInk
 {
     static constexpr auto light = ForegroundBrushes::Light, dark = ForegroundBrushes::Dark;
-    ForegroundBrushes labels;
+    ForegroundBrushes labels, loadingLabels;
+
+    // The native tile can be disabled or use a dimmed label until state
+    // arrives. Keep its alpha and brush opacity. Never take over the tile
+    // state, an accent, an animation binding, or the normal label's lease.
+    void PrimeFaintLabel(panes::TextBlock const& text, bool useLight)
+    {
+        const auto prop = panes::TextBlock::ForegroundProperty();
+        loadingLabels.Apply(text, prop, useLight ? light : dark, true,
+            [&](auto const& local, auto& color) -> std::optional<double> {
+                if (local != xaml::DependencyProperty::UnsetValue() &&
+                    !local.template try_as<media::SolidColorBrush>()) return {};
+                const auto brush = text.Foreground().try_as<media::SolidColorBrush>();
+                if (!brush || NeutralInk(brush)) return {};
+                const auto c = brush.Color();
+                if (!c.A || brush.Opacity() <= 0 ||
+                    (std::max)({c.R,c.G,c.B}) - (std::min)({c.R,c.G,c.B}) > 28) return {};
+                color.A = c.A;
+                return brush.Opacity();
+            });
+    }
 
     struct InkPath
     {
-        bool visibleInk{}, activeTileStrip{}, slider{}, volume{}, darkSurface{}, underRow{}, wifiRow{};
+        bool tileGrid{}, disabled{}, visibleInk{}, activeTileStrip{}, slider{}, volume{}, darkSurface{}, underRow{}, wifiRow{};
     };
 
     static bool NeutralInk(media::Brush const& foreground)
@@ -89,10 +109,10 @@ class QuickSettingsInk
     }
 
     template<typename BindRowRim>
-    void PaintBluetoothRows(xaml::FrameworkElement const& start, xaml::XamlRoot const& root,
+    void PaintDeviceRows(xaml::FrameworkElement const& start, xaml::XamlRoot const& root,
         bool lightInk, std::vector<xaml::FrameworkElement>& kept, BindRowRim const& bindRowRim)
     {
-        const auto route = quick_settings_tree::FindBluetoothLists(start, root);
+        const auto route = quick_settings_tree::FindDeviceLists(start, root);
         if (route.lists.empty()) return;
         unsigned budget = 1000;
         const auto visit = [&](auto&& self, xaml::DependencyObject const& node, unsigned depth,
@@ -106,10 +126,10 @@ class QuickSettingsInk
                     e.try_as<panes::TextBox>() || e.try_as<panes::ComboBox>() || e.try_as<panes::PasswordBox>())
                     return;
                 if (const auto c = e.try_as<panes::Control>(); c && !c.IsEnabled()) return;
-                if (!inRow && quick_settings_tree::IsBluetoothDeviceRow(e))
+                if (!inRow && quick_settings_tree::IsDeviceRow(e))
                 {
                     if (e.ActualHeight() <= 0) return;
-                    bindRowRim(e);
+                    if (route.bluetooth) bindRowRim(e);
                     inRow = true;
                     rowDepth = 0;
                 }
@@ -119,12 +139,18 @@ class QuickSettingsInk
                     if (e.try_as<primitives::ButtonBase>()) return;
                     useLight = ResolveSurfaceInk(e, useLight);
                     const auto tone = useLight ? light : dark;
-                    if (e.try_as<panes::TextBlock>()) Ink(e, panes::TextBlock::ForegroundProperty(), tone, kept);
+                    if (route.audio)
+                    {
+                        if (e.try_as<panes::ListViewItem>())
+                            Ink(e, panes::Control::ForegroundProperty(), tone, kept);
+                        PaintElementInk(e, e.Name(), {.darkSurface=useLight, .underRow=true}, true, kept);
+                    }
+                    else if (e.try_as<panes::TextBlock>()) Ink(e, panes::TextBlock::ForegroundProperty(), tone, kept);
                     else if (e.try_as<panes::RichTextBlock>())
                         Ink(e, panes::RichTextBlock::ForegroundProperty(), tone, kept);
                     else if (e.try_as<panes::ContentPresenter>())
                         Ink(e, panes::ContentPresenter::ForegroundProperty(), tone, kept);
-                    if (e.try_as<primitives::ListViewItemPresenter>())
+                    if (!route.audio && e.try_as<primitives::ListViewItemPresenter>())
                     {
                         Ink(e, primitives::ListViewItemPresenter::SelectedForegroundProperty(), tone, kept);
                         Ink(e, primitives::ListViewItemPresenter::PointerOverForegroundProperty(), tone, kept);
@@ -140,7 +166,8 @@ class QuickSettingsInk
 
     template<typename BindRowRim>
     void PaintForeground(xaml::FrameworkElement const& start, xaml::FrameworkElement const& plate,
-        bool detail, bool lightInk, std::vector<xaml::FrameworkElement>& kept, BindRowRim const& bindRowRim)
+        bool detail, bool lightInk, std::vector<xaml::FrameworkElement>& kept, BindRowRim const& bindRowRim,
+        bool priming = false)
     {
         const auto root = plate.XamlRoot();
         unsigned budget = 1550;
@@ -150,12 +177,23 @@ class QuickSettingsInk
             --budget;
             if (auto e = node.try_as<xaml::FrameworkElement>())
             {
-                if (!e.IsLoaded() || e.XamlRoot() != root || e.Visibility() != xaml::Visibility::Visible ||
+                // Initial layout can have attached template children whose Loaded
+                // event has not fired. Still require the exact live XAML root.
+                if ((!priming && !e.IsLoaded()) || !root || e.XamlRoot() != root || e.Visibility() != xaml::Visibility::Visible ||
                     (depth && e.try_as<panes::Frame>()) || (!detail && e.try_as<panes::Page>()) ||
                     e.try_as<panes::TextBox>() || e.try_as<panes::PasswordBox>() || e.try_as<panes::ComboBox>())
                     return;
                 const auto control = e.try_as<panes::Control>();
-                if (control && !control.IsEnabled()) return;
+                // The unpin glyph and its round backing are a native contrast
+                // pair, including hover and pressed states. Do not recolor either.
+                if (!detail && e.try_as<panes::Button>() && (e.Name() == L"UnpinButton" ||
+                    xaml::Automation::AutomationProperties::GetAutomationId(e) == L"UnpinButton")) return;
+                path.tileGrid |= priming && e.Name() == L"L1Grid";
+                if (control && !control.IsEnabled())
+                {
+                    if (!path.tileGrid) return;
+                    path.disabled = true;
+                }
                 // The switch itself carries state (track/thumb); leave it alone.
                 if (e.try_as<panes::ToggleSwitch>()) return;
                 const auto name = e.Name();
@@ -180,7 +218,7 @@ class QuickSettingsInk
                     if (!detail && !path.visibleInk && !path.slider) return;
                     // Source for templated audio controls and buttons with no
                     // separately exposed monochrome glyph.
-                    if ((!path.slider || path.volume) && (path.visibleInk || detail))
+                    if (!path.disabled && (!path.slider || path.volume) && (path.visibleInk || detail))
                     {
                         auto localTone = path.darkSurface;
                         if (media::VisualTreeHelper::GetChildrenCount(b) == 1)
@@ -193,7 +231,10 @@ class QuickSettingsInk
 
                 path.darkSurface = ResolveSurfaceInk(e, path.darkSurface);
 
-                if (path.visibleInk || detail)
+                if (path.tileGrid && !path.slider)
+                    if (const auto label = e.try_as<panes::TextBlock>())
+                        PrimeFaintLabel(label, path.activeTileStrip || path.darkSurface);
+                if (!path.disabled && (path.visibleInk || detail))
                 {
                     PaintElementInk(e, name, path, detail, kept);
                 }
@@ -235,15 +276,27 @@ class QuickSettingsInk
     }
 
 public:
+    bool Prime(xaml::FrameworkElement const& plate, bool lightInk)
+    {
+        std::vector<xaml::FrameworkElement> kept;
+        // A new visual state can change an inherited foreground without
+        // replacing a local value. Re-read the native value before re-priming.
+        EndOpening();
+        PaintForeground(plate, plate, false, lightInk, kept, [](auto const&){}, true);
+        return !kept.empty() || !loadingLabels.Empty();
+    }
+
     template<typename BindRowRim>
     void Apply(xaml::FrameworkElement const& start, xaml::FrameworkElement const& plate,
         xaml::XamlRoot const& xamlRoot, bool detail, bool lightInk,
         std::vector<xaml::FrameworkElement>& kept, BindRowRim const& bindRowRim)
     {
         PaintForeground(start, plate, detail, lightInk, kept, bindRowRim);
-        if (detail) PaintBluetoothRows(start, xamlRoot, lightInk, kept, bindRowRim);
+        if (detail) PaintDeviceRows(start, xamlRoot, lightInk, kept, bindRowRim);
     }
 
     void Prune(std::vector<xaml::FrameworkElement> const& keptLabels) { labels.Prune(keptLabels); }
-    void Reset() noexcept { labels.Reset(); }
+    bool Changed() const { return labels.Changed() || loadingLabels.Changed(); }
+    void EndOpening() noexcept { loadingLabels.Reset(); }
+    void Reset() noexcept { EndOpening(); labels.Reset(); }
 };

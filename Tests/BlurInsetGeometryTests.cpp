@@ -1,16 +1,13 @@
 #include "../Native/StartMaterialSource/BlurInsetGeometry.h"
 #include <cassert>
 int main() {
-    using glass_optics::BlurInsetGeometry;
-    auto off = BlurInsetGeometry(800.f,900.f,16.f,false);
-    assert(off.inset==0 && off.width==800 && off.height==900 && off.radius==16);
-    auto enabled = BlurInsetGeometry(800.f,900.f,16.f,true);
-    assert(enabled.inset>=22 && enabled.inset<=24 && enabled.width==800-2*enabled.inset);
-    assert(enabled.height==900-2*enabled.inset && enabled.radius==0);
-    auto rounding = BlurInsetGeometry(800.f,900.f,32.f,true);
-    assert(rounding.radius==32-rounding.inset);
-    auto tiny = BlurInsetGeometry(44.f,20.f,4.f,true);
-    assert(tiny.inset==0 && tiny.width==44 && tiny.height==20);
-    auto invalid = BlurInsetGeometry(-1.f,0.f,4.f,true);
-    assert(invalid.inset==0);
+    using glass_optics::BlurPlateGeometry;
+    const auto start = BlurPlateGeometry(800,900,16);
+    assert(start.width==800 && start.height==900 && start.radius==16);
+    const auto compact = BlurPlateGeometry(263,163,16);
+    assert(compact.width==263 && compact.height==163 && compact.radius==16);
+    const auto clipped = BlurPlateGeometry(44,20,16);
+    assert(clipped.width==44 && clipped.height==20 && clipped.radius==10);
+    const auto invalid = BlurPlateGeometry(-1,0,4);
+    assert(invalid.width==0 && invalid.height==0 && invalid.radius==0);
 }

@@ -66,22 +66,64 @@ int ReadControl(HWND relay, wchar_t const* name)
     return static_cast<int>(reinterpret_cast<INT_PTR>(GetPropW(relay, name)));
 }
 
-popup_glass::Appearance ReadPopupAppearance(HWND relay, bool popup)
+bool ActiveSearchPage() noexcept
 {
-    const auto read = [&](wchar_t const* panelKey, wchar_t const* popupKey) {
-        return ReadControl(relay, popup ? popupKey : panelKey);
-    };
-    const auto transparency = read(L"DesktopGlass.StartMaterial.PanelTransparency", L"DesktopGlass.StartMaterial.PopupTransparency");
-    const auto refraction = read(L"DesktopGlass.StartMaterial.PanelRefraction", L"DesktopGlass.StartMaterial.PopupRefraction");
-    const auto blur = read(L"DesktopGlass.StartMaterial.PanelBlur", L"DesktopGlass.StartMaterial.PopupBlur");
-    const auto body = read(L"DesktopGlass.StartMaterial.PanelBodyOpacity", L"DesktopGlass.StartMaterial.PopupBodyOpacity");
-    const auto material = read(L"DesktopGlass.StartMaterial.PanelMaterial", L"DesktopGlass.StartMaterial.PopupMaterial");
-    const auto text = read(L"DesktopGlass.StartMaterial.PanelTextTone", L"DesktopGlass.StartMaterial.PopupTextTone");
-    const auto tint = read(L"DesktopGlass.StartMaterial.PanelTint", L"DesktopGlass.StartMaterial.PopupTint");
+    const auto search = FindWindowW(nullptr, searchControlTitle);
+    if (!search || GetMode(search) != Mode::Tracking) return false;
+    const auto relay = FindRelay();
+    DWORD controller{}, publisher{}, foreground{}, hit{};
+    GetWindowThreadProcessId(relay, &controller);
+    GetWindowThreadProcessId(search, &publisher);
+    if (!controller || controller != publisher) return false;
+    const auto pid = static_cast<DWORD>(ReadControl(search, L"DesktopGlass.StartMaterial.SearchOwner"));
+    GetWindowThreadProcessId(GetForegroundWindow(), &foreground);
+    if (!pid || pid != foreground) return false;
+    const auto width = ReadControl(search, L"DesktopGlass.StartMaterial.Width");
+    const auto height = ReadControl(search, L"DesktopGlass.StartMaterial.Height");
+    if (width < 240 || height < 240) return false;
+    const POINT top{ReadControl(search, L"DesktopGlass.StartMaterial.X") + width / 2,
+                    ReadControl(search, L"DesktopGlass.StartMaterial.Y") + 16};
+    GetWindowThreadProcessId(WindowFromPoint(top), &hit);
+    return hit == pid && width == ReadControl(search, L"DesktopGlass.StartMaterial.Width");
+}
+
+namespace {
+struct AppearanceKeys { const wchar_t *transparency, *refraction, *blur, *body, *material, *text, *tint; };
+#define DG_KEYS(prefix) AppearanceKeys{ L"DesktopGlass.StartMaterial." prefix L"Transparency", \
+    L"DesktopGlass.StartMaterial." prefix L"Refraction", L"DesktopGlass.StartMaterial." prefix L"Blur", \
+    L"DesktopGlass.StartMaterial." prefix L"BodyOpacity", L"DesktopGlass.StartMaterial." prefix L"Material", \
+    L"DesktopGlass.StartMaterial." prefix L"TextTone", L"DesktopGlass.StartMaterial." prefix L"Tint" }
+constexpr auto panelKeys = DG_KEYS(L"Panel"), popupKeys = DG_KEYS(L"Popup");
+constexpr auto jumpKeys = DG_KEYS(L"Jump"), imeKeys = DG_KEYS(L"Ime"), pickerKeys = DG_KEYS(L"Picker");
+#undef DG_KEYS
+
+popup_glass::Appearance ReadProfile(HWND relay, AppearanceKeys const& keys, int rimOwner = 0)
+{
+    const auto transparency = ReadControl(relay, keys.transparency);
+    const auto refraction = ReadControl(relay, keys.refraction);
+    const auto blur = ReadControl(relay, keys.blur);
+    const auto body = ReadControl(relay, keys.body);
+    const auto material = ReadControl(relay, keys.material);
+    const auto text = ReadControl(relay, keys.text);
+    const auto tint = ReadControl(relay, keys.tint);
     return {1.f - std::clamp(transparency - 1, 0, 100) / 100.f,
         std::clamp(refraction - 1, 0, 100) / 100.f, std::clamp(blur - 1, 0, 30),
-        std::clamp(body - 1, 0, 100), std::clamp(material - 1, 0, 4), text, static_cast<unsigned int>(tint),
-        !popup && ReadControl(relay, L"DesktopGlass.StartMaterial.SeparateBlurEdge") == 1};
+        body ? std::clamp(body - 1, 0, 100) : 0, std::clamp(material - 1, 0, 4), text, static_cast<unsigned int>(tint),
+        rimOwner == 1, rimOwner == 2};
+}
+
+}
+
+popup_glass::Appearance ReadPopupAppearance(HWND relay, bool popup)
+{
+    return ReadProfile(relay, popup ? popupKeys : panelKeys,
+        popup ? 0 : ReadControl(relay, L"DesktopGlass.StartMaterial.GpuRim"));
+}
+
+popup_glass::Appearance ReadMenuAppearance(HWND relay, MenuGroup group)
+{
+    const auto& keys = group == MenuGroup::Jump ? jumpKeys : group == MenuGroup::Ime ? imeKeys : pickerKeys;
+    return ReadProfile(relay, ReadControl(relay, keys.material) ? keys : popupKeys);
 }
 
 Mode GetMode(HWND relay)

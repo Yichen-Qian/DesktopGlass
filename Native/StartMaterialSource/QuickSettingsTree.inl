@@ -20,21 +20,21 @@ namespace quick_settings_tree
         return find(find, start, 0);
     }
 
-    struct BluetoothLists
+    struct DeviceLists
     {
-        bool page{};
+        bool bluetooth{}, audio{};
         std::vector<xaml::FrameworkElement> lists;
     };
 
-    static bool IsBluetoothDeviceRow(xaml::FrameworkElement const& e)
+    static bool IsDeviceRow(xaml::FrameworkElement const& e)
     {
         return e.try_as<panes::ListViewItem>() ||
             winrt::get_class_name(e) == L"DevicesFlowUI.View.NoKeyboardFocusListViewItem";
     }
 
-    static BluetoothLists FindBluetoothLists(xaml::FrameworkElement const& start, xaml::XamlRoot const& root)
+    static DeviceLists FindDeviceLists(xaml::FrameworkElement const& start, xaml::XamlRoot const& root)
     {
-        BluetoothLists result;
+        DeviceLists result;
         const auto frame = start.try_as<panes::Frame>();
         if (!frame) return result;
         const auto page = frame.Content().try_as<panes::Page>();
@@ -44,35 +44,63 @@ namespace quick_settings_tree
         // The live Bluetooth detail exposes a stable toggle ID, but the two
         // device lists need not have template names or automation IDs.
         unsigned budget = 1500;
-        const auto find = [&](auto&& self, xaml::DependencyObject const& node, unsigned depth) -> void {
+        const auto find = [&](auto&& self, xaml::DependencyObject const& node, unsigned depth,
+            bool inGrid, bool audioSection) -> void {
             if (!node || !budget || depth > 48) return;
             --budget;
             if (auto e = node.try_as<xaml::FrameworkElement>())
             {
                 if (!e.IsLoaded() || e.XamlRoot() != root || e.Visibility() != xaml::Visibility::Visible ||
                     (depth && e.try_as<panes::Frame>())) return;
-                const bool headerPath = static_cast<bool>(e.try_as<panes::ToggleSwitch>());
+                // The sound page hosts its lists inside separate GridView sections.
+                // Keep the evidence local to the branch, not sibling tiles.
+                inGrid = inGrid || static_cast<bool>(e.try_as<panes::GridView>());
+                const bool headerPath = !inGrid && static_cast<bool>(e.try_as<panes::ToggleSwitch>());
                 if (headerPath && xaml::Automation::AutomationProperties::GetAutomationId(e) ==
                     L"Microsoft.QuickAction.Bluetooth")
                 {
-                    result.page = true;
+                    result.bluetooth = true;
                     return;
                 }
+                // Both output and spatial sound use virtualized ListView rows.
+                // The spatial list itself may have no ID. Identify the active
+                // detail page by its output list or header, never by row text.
+                const auto type = winrt::get_class_name(e);
+                if (type == L"QuickActions.VolumeEndpointListWinuiFluent" ||
+                    type == L"QuickActions.VolumeMixer" || type == L"QuickActions.SpatialFormat" ||
+                    e.Name() == L"VolumeEndpointListWinuiFluent" || e.Name() == L"SpatialFormat" ||
+                    e.Name() == L"VolumeMixer")
+                {
+                    audioSection = true;
+                    result.audio = true;
+                }
+                const auto id = (e.try_as<panes::TextBlock>() || e.try_as<panes::ListView>()) ?
+                    xaml::Automation::AutomationProperties::GetAutomationId(e) : winrt::hstring{};
+                if (e.try_as<panes::TextBlock>() &&
+                    (e.Name() == L"OutputGroupTitle" || id == L"OutputGroupTitle" ||
+                     e.Name() == L"SpatialGroupTitle" || id == L"SpatialGroupTitle"))
+                    result.audio = true;
                 if (e.try_as<panes::ListView>())
                 {
-                    if (result.lists.size() < 4 && e.ActualHeight() > 0)
+                    if (e.Name() == L"ListWithOutputGroupTitle" || id == L"ListWithOutputGroupTitle" ||
+                        e.Name() == L"ListWithoutOutputGroupTitle" || id == L"ListWithoutOutputGroupTitle")
+                    {
+                        audioSection = true;
+                        result.audio = true;
+                    }
+                    if ((!inGrid || audioSection) && e.ActualHeight() > 0)
                         result.lists.push_back(e);
                     // The toggle used to authenticate the page must not
                     // come from inside a device row or list template.
                     return;
                 }
-                if (e.try_as<panes::GridView>() || IsBluetoothDeviceRow(e)) return;
+                if (IsDeviceRow(e)) return;
             }
             for (int i = 0, n = media::VisualTreeHelper::GetChildrenCount(node); i < n && budget; ++i)
-                self(self, media::VisualTreeHelper::GetChild(node, i), depth + 1);
+                self(self, media::VisualTreeHelper::GetChild(node, i), depth + 1, inGrid, audioSection);
         };
-        find(find, page, 0);
-        if (!result.page) result.lists.clear();
+        find(find, page, 0, false, false);
+        if (!result.bluetooth && !result.audio) result.lists.clear();
         return result;
     }
 

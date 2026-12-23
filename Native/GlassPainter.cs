@@ -213,6 +213,36 @@ internal static class GlassPainter
         graphics.DrawPath(pen, shape);
     }
 
+    // The split renderer owns refraction. The interaction layer paints just
+    // the moving highlight along its upper rim, even between controls.
+    private static float TaskbarReach(ShellWindow window) =>
+        Math.Clamp(window.Bounds.Height * 1.5f, 33 * window.Scale, 98 * window.Scale);
+
+    internal static Rectangle TaskbarGlintBounds(ShellWindow window, Point local)
+    {
+        var plate = SurfaceBounds(window);
+        if (window.Surface != Surface.Taskbar || !plate.Contains(local)) return Rectangle.Empty;
+        var radius = (int)Math.Ceiling(TaskbarReach(window)) + 2;
+        return Clip(new Rectangle(local.X - radius, 0, radius * 2 + 1,
+            (int)Math.Ceiling(8 * window.Scale)), plate);
+    }
+
+    internal static void PaintTaskbarGlint(Graphics graphics, ShellWindow window, Point local, Appearance appearance)
+    {
+        var strip = TaskbarGlintBounds(window, local);
+        if (strip.IsEmpty) return;
+        var state = graphics.Save();
+        try
+        {
+            graphics.SetClip(strip, CombineMode.Intersect);
+            graphics.SmoothingMode = SmoothingMode.AntiAlias;
+            DrawLocal(graphics, SurfaceBounds(window), local, TaskbarReach(window),
+                132, CornerRadius(window),
+                1.25f * window.Scale, appearance);
+        }
+        finally { graphics.Restore(state); }
+    }
+
     public static Rectangle PointerRimBounds(ShellWindow window, Point pointer)
     {
         var size = window.Bounds.Size;
@@ -231,8 +261,7 @@ internal static class GlassPainter
         var plate = SurfaceBounds(window);
         var radius = Math.Min(CornerRadius(window), Math.Min(plate.Width, plate.Height) / 2f);
         var tint = appearance.Tint is int value ? Color.FromArgb(value) : Color.FromArgb(171, 190, 214);
-        var tintOpacity = appearance.Material switch { Material.Frost => 52, Material.Contrast => 88, Material.Clear => 0, _ => 9 };
-        if (appearance.Tint is not null) tintOpacity = Math.Max(tintOpacity, 22);
+        var tintOpacity = appearance.Tint is null ? 9 : 22;
         using var body = new Bitmap(size.Width, size.Height, PixelFormat.Format32bppPArgb);
         using (var paint = Graphics.FromImage(body))
         {
@@ -305,7 +334,7 @@ internal static class GlassPainter
                 var closeness = 1 - Math.Max(0, outside) / reach;
                 var depth = Math.Clamp(-2 * outside / Math.Min(box.Width, box.Height), 0, 1);
                 var radius = (16 + 16 * Math.Sqrt(depth)) * scale + Math.Max(0, outside) * .75;
-                var opacity = (appearance.Material == Material.Contrast ? 152 : 132) * Math.Pow(closeness, 1.35);
+                var opacity = (132) * Math.Pow(closeness, 1.35);
                 var cornerRadius = box.Width > 2 * box.Height ? box.Height / 2f : 7 * scale;
                 if (outside <= 0)
                     DrawLocal(graphics, box, new Point(box.Left + box.Width / 2, box.Top + box.Height / 2),

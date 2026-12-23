@@ -1,4 +1,44 @@
 #include "GlassOptics.h"
+#include "PopupTransition.h"
+namespace {
+using namespace popup_glass;
+static_assert(MovingPlate(L"ControlCenterRegion") && MovingPlate(L"CalendarCenterGrid") &&
+              MovingPlate(L"NotificationCenterGrid") && !MovingPlate(L"JumpListRestyledAcrylic") &&
+              !MovingPlate(L"AppBorder") && !MovingPlate(L"MediaTransportControlsRegion"));
+static_assert(StartAppMenu(StartAppCommand(L"Unpin from Start") | StartAppCommand(L"Uninstall")));
+static_assert(StartAppMenu(StartAppCommand(L"\u56fa\u5b9a\u5230\u4efb\u52a1\u680f") |
+                           StartAppCommand(L"\u5378\u8f7d")));
+static_assert(!StartAppMenu(StartAppCommand(L"Restart") | StartAppCommand(L"Shut down")));
+static_assert(!StartAppMenu(StartAppCommand(L"Uninstall")));
+static_assert(!StartAppMenu(StartAppCommand(L"Pin to taskbar") | StartAppCommand(L"Pin to taskbar")));
+static_assert(PowerLayerOpacity(30,30,true,0,0) == .5f);
+static_assert(PowerLayerOpacity(30,30,false,0,0) == 1.f);
+static_assert(PowerLayerOpacity(0,30,true,0,0) == 1.f);
+static_assert(PowerLayerOpacity(30,0,true,0,0) == 1.f);
+static_assert(PowerLayerOpacity(30,30,true,0xff223344,0) == 1.f);
+static_assert(PowerLayerOpacity(30,30,true,0,10) == 1.f);
+constexpr bool JumpHandoff()
+{
+    JumpVisibility gate;
+    if (!gate.CanResume(Placement::Visible)) return false;
+    gate.suspended = true;
+    for (int i=0; i<60; ++i)
+        if (gate.CanResume(Placement::Missing) || gate.CanResume(Placement::OccludedByInput)) return false;
+    return gate.CanResume(Placement::Visible) && !gate.suspended;
+}
+static_assert(JumpHandoff());
+}
+#include "WinXMenuIdentity.h"
+static_assert(popup_glass::ConfirmedWinX(15, 16));
+static_assert(!popup_glass::ConfirmedWinX(15, 2));
+static_assert(popup_glass::ConfirmedWinX(7, 8));
+static_assert(popup_glass::ConfirmedWinX(11, 45));
+static_assert(!popup_glass::ConfirmedWinX(9, 16));
+static_assert(!popup_glass::ConfirmedWinX(14, 16));
+static_assert(!popup_glass::ConfirmedWinX(1, 16));
+static_assert(popup_glass::WinXLabel(L"Shut down or sign out",true)==1);
+static_assert(popup_glass::WinXLabel(L"Shut down or sign out",false)==0);
+static_assert(popup_glass::WinXLabel(L"\u8bbe\u5907\u7ba1\u7406\u5668",false)==2);
 #include "PopupTextTone.h"
 #include "ImeMenuIdentity.h"
 #include "PopupPlacement.h"
@@ -113,6 +153,17 @@ int main()
         popup_glass::TextTone::SharedInk(0, 0) ||
         popup_glass::TextTone::SharedInk(1, 2) != true ||
         popup_glass::TextTone::SharedInk(2, 1) != false) return 8;
+    static_assert(popup_glass::CurrentInkFrame((100ULL<<32)|2,2,225));
+    static_assert(!popup_glass::CurrentInkFrame((100ULL<<32)|2,2,226));
+    static_assert(!popup_glass::CurrentInkFrame((100ULL<<32)|2,4,200));
+    static_assert(!popup_glass::CurrentInkFrame(0,0,20));
+    static_assert(popup_glass::CurrentInkFrame((0xfffffff0ULL<<32)|2,2,0x100000010ULL));
+    constexpr auto fgStamp = (100ULL<<32)|7, bands = 0xfefefefe20202020ULL;
+    if (popup_glass::OpeningLevel(fgStamp,bands,7,421,0,1) ||
+        popup_glass::OpeningLevel(fgStamp,bands,8,200,0,1) ||
+        popup_glass::OpeningLevel(fgStamp,bands,7,200,1,1) ||
+        popup_glass::OpeningLevel(fgStamp,bands,7,200,0,.5f).value_or(1) > .13f ||
+        popup_glass::OpeningLevel(fgStamp,bands,7,200,.5f,1).value_or(0) < .99f) return 81;
     popup_glass::TextTone fromDarkTaskbar;
     if (fromDarkTaskbar.Update(0, {}, 10, false, false) != false ||
         fromDarkTaskbar.Update(0, .48f, 20, false, false) != false) return 9;

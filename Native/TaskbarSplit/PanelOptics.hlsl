@@ -1,6 +1,6 @@
 
 Texture2D<float4> backdrop : register(t0);
-cbuffer Params : register(b0) { int2 panelSize; int2 sourceSize; int2 origin; float scale; float radius; float opacity; float refraction; float blur; uint tint; };
+cbuffer Params : register(b0) { int2 panelSize; int2 sourceSize; int2 origin; float scale; float radius; float opacity; float refraction; float blur; uint tint; int2 localOffset; int2 padding; };
 float4 VS(uint id: SV_VertexID): SV_POSITION {
     return float4(id == 1 ? 3 : -1, id == 2 ? -3 : 1, 0, 1);
 }
@@ -10,10 +10,20 @@ float tap(int2 p,int ch) {
 #ifdef DG_PANEL
     // No source inside or within 2 pixels of the plate, even for corner/blur taps.
     int2 lo=origin-3, hi=origin+panelSize+2;
+    // If a side has no exterior, use the nearest available exterior. Clamp
+    // before testing membership, so a missing side never resolves inside.
+    p=clamp(p,0,sourceSize-1);
     if(all(p>lo) && all(p<hi)){
-        int2 a=p-lo,b=hi-p;
-        if(min(a.x,b.x)<min(a.y,b.y))p.x=a.x<b.x?lo.x:hi.x;
-        else p.y=a.y<b.y?lo.y:hi.y;
+        int4 d=int4(p-lo,hi-p);
+        if(lo.x<0)d.x=100000;
+        if(lo.y<0)d.y=100000;
+        if(hi.x>=sourceSize.x)d.z=100000;
+        if(hi.y>=sourceSize.y)d.w=100000;
+        int nearest=min(min(d.x,d.z),min(d.y,d.w));
+        if(d.y==nearest)p.y=lo.y;
+        else if(d.w==nearest)p.y=hi.y;
+        else if(d.x==nearest)p.x=lo.x;
+        else p.x=hi.x;
     }
 #endif
     return linearize(backdrop.Load(int3(clamp(p,0,sourceSize-1),0))[ch]); }
@@ -24,6 +34,7 @@ float sampleLinear(float2 p,int ch) {
 float bell(float v,float peak,float s) { float a=(v-peak)/s; return exp(-.5*a*a); }
 float taper(float v,float peak,float spread) { float a=max(0,1-abs(v-peak)/spread); return a*a; }
 float4 PS(float4 pos: SV_POSITION):SV_TARGET {
+    pos.xy-=localOffset;
     float2 halfSize=.5*panelSize;
     float2 local=pos.xy-halfSize;
     float2 q=abs(local)-halfSize+radius;
@@ -48,12 +59,6 @@ float4 PS(float4 pos: SV_POSITION):SV_TARGET {
     float reflected=(bevel+.17*shoulder)*(.13+.22*curvature)*strength;
     float side=lip*.095*n.x*n.x*strength;
     float a=clamp(spec+lens*(.33+.22*opacity)+reflected+side,0,.63+.3*spec);
-#ifdef DG_PANEL
-    // v149 keeps the tracking highlight and reflection with its lens strength set to zero.
-    // Compose just the missing optical coverage instead of painting the rim twice.
-    float baseA=clamp(spec+reflected+side,0,.63+.3*spec);
-    a=saturate((a-baseA)/max(.001,1-coverage*baseA));
-#endif
     float2 p=floor(pos.xy)+origin;
     float2 tangent=float2(-n.y,n.x)*sqrt(blur)*scale;
     float2 reflection=p+n*(depth+(2+1.1*bevel*band0/scale)*scale);

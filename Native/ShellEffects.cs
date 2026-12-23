@@ -33,9 +33,13 @@ internal sealed class ShellEffects : IDisposable
     private long nextWindowScan, nextControlScan, nextTaskbarBodyScan;
     private volatile bool disposed;
 
-    public ShellEffects(Func<Preferences> settings, Func<bool> nativeTaskbar)
+    private readonly Func<IntPtr, bool> onForeground;
+    private readonly OpeningWindow openingWindow = new();
+    private int checkingForeground;
+    public ShellEffects(Func<Preferences> settings, Func<bool> nativeTaskbar, Func<IntPtr, bool> onForeground)
     {
         this.settings = settings;
+        this.onForeground = onForeground;
         taskbarBodies = new(nativeTaskbar);
         try { controlGlintLayer = new(interactionOnly: true); }
         catch (System.ComponentModel.Win32Exception error)
@@ -48,6 +52,14 @@ internal sealed class ShellEffects : IDisposable
 
     private void QueueFrame()
     {
+        if (disposed) return;
+        // Reuse the existing clock. Only the transition wakes panel work, even
+        // when the taskbar itself is idle and the mouse hasn't moved.
+        if (Interlocked.Exchange(ref checkingForeground, 1) == 0)
+        {
+            try { openingWindow.Observe(ShellReader.GetForegroundWindow(), Environment.TickCount64, onForeground); }
+            finally { Volatile.Write(ref checkingForeground, 0); }
+        }
         if (disposed || Volatile.Read(ref frameQueued) != 0 ||
             idleFrame.CanSkip(Environment.TickCount64, static () => Cursor.Position) ||
             Interlocked.Exchange(ref frameQueued, 1) != 0) return;
@@ -76,6 +88,82 @@ internal sealed class ShellEffects : IDisposable
         finally { Volatile.Write(ref frameQueued, 0); }
     }
 
+    [System.Runtime.InteropServices.DllImport("dwmapi.dll")]
+    private static extern int DwmFlush();
+    private int tracking;
+    private Point lastObserved, delivered;
+    private long due;
+    private int priorRate;
+    private IntPtr splitOwner;
+
+    // One compositor wait per display opportunity, only during a pointer burst.
+    // No shell scans, backdrop reads or timer-resolution changes on this path.
+    private void Track(Point point, int rate)
+    {
+        if (rate == 0 || point == lastObserved) return;
+        lastObserved = point;
+        if (!active.Values.Any(e => e.Exposed && e.Window.Bounds.Contains(point)) ||
+            Interlocked.CompareExchange(ref tracking, 1, 0) != 0) return;
+        _ = Task.Run(() =>
+        {
+            try
+            {
+                var last = point;
+                var moved = Environment.TickCount64;
+                while (!disposed && Environment.TickCount64 - moved < 90)
+                {
+                    var start = Stopwatch.GetTimestamp();
+                    if (DwmFlush() != 0 || disposed || Stopwatch.GetElapsedTime(start).TotalMilliseconds < .3) break;
+                    var current = Cursor.Position;
+                    if (current == last) continue;
+                    moved = Environment.TickCount64;
+                    last = current;
+                    ui.Send(_ => DrawPointer(), null);
+                }
+            }
+            catch (Exception ex) when (ex is InvalidOperationException or System.ComponentModel.InvalidAsynchronousStateException)
+            { Trace.TraceWarning(ex.Message); }
+            finally { Volatile.Write(ref tracking, 0); }
+        });
+    }
+
+    private Point SamplePointer(Point current, int rate)
+    {
+        var now = Stopwatch.GetTimestamp();
+        if (rate > 0 && rate == priorRate && now < due) return delivered;
+        if (current != delivered || rate != priorRate)
+        {
+            var period = rate > 0 ? Stopwatch.Frequency / rate : 0;
+            due = rate != priorRate || now - due >= period ? now + period : due + period;
+            priorRate = rate;
+            delivered = current;
+        }
+        return delivered;
+    }
+
+    private void DrawPointer()
+    {
+        if (disposed) return;
+        var p = settings();
+        if (p.GlobalFrameRate == 0) return;
+        var previous = delivered;
+        var mouse = SamplePointer(Cursor.Position, FrameCadence.Glint(p.GlobalFrameRate));
+        if (previous == mouse) return;
+        foreach (var e in active.Values)
+        {
+            if (e.Dirty || !e.Exposed) continue;
+            try
+            {
+                if (e.Window.Surface == Surface.Taskbar && e.Window.Handle == splitOwner && splitPreview.Ready)
+                    controlGlintLayer?.PaintInteraction(e.Window, e.Controls, p.Taskbar, mouse, false);
+                else if (e.Window.Surface == Surface.Tray)
+                    e.Layer.Paint(e.Window, e.Controls, p.Tray, mouse, false, cachedTaskbar: false);
+            }
+            catch (Exception ex) when (ex is System.ComponentModel.Win32Exception or System.Runtime.InteropServices.ExternalException)
+            { e.Dirty = true; }
+        }
+    }
+
     private void Draw()
     {
         var now = Environment.TickCount64;
@@ -95,9 +183,13 @@ internal sealed class ShellEffects : IDisposable
         if (now >= nextTaskbarBodyScan)
         {
             nextTaskbarBodyScan = now + 1000;
-            taskbarBodies.Apply(preferences.Taskbar, deferFallbackFor);
+            taskbarBodies.Apply(deferFallbackFor);
         }
-        var splitOwnsTaskbar = UpdateTaskbarSplit(preferences, mouse, now);
+        var glintRate = FrameCadence.Glint(preferences.GlobalFrameRate);
+        Track(mouse, glintRate);
+        var pointer = SamplePointer(mouse, glintRate);
+        var splitOwnsTaskbar = UpdateTaskbarSplit(preferences, pointer, now);
+
 
         foreach (var entry in active.Values.ToArray())
         {
@@ -106,7 +198,7 @@ internal sealed class ShellEffects : IDisposable
                 var appearance = preferences.For(entry.Window.Surface);
                 var taskbar = entry.Window.Surface == Surface.Taskbar;
                 var retained = taskbar && entry.Window == autohideTaskbar;
-                if (taskbar && splitOwnsTaskbar) continue;
+                if (taskbar && splitOwnsTaskbar && entry.Window.Handle == splitOwner) continue;
                 if (taskbar) UpdateTaskbarRims(entry, appearance, mouse, now, refresh: !retained || entry.Exposed);
                 if (retained && !entry.Exposed) continue;
                 if (!entry.Exposed)
@@ -115,7 +207,7 @@ internal sealed class ShellEffects : IDisposable
                     entry.Dirty = true;
                     nextControlScan = 0;
                 }
-                var hasContent = entry.Layer.Paint(entry.Window, entry.Controls, appearance, mouse, entry.Dirty, cachedTaskbar: taskbar);
+                var hasContent = entry.Layer.Paint(entry.Window, entry.Controls, appearance, taskbar ? mouse : pointer, entry.Dirty, cachedTaskbar: taskbar);
                 if (scanWindows && hasContent) entry.Layer.RaiseAbove(entry.Window.Handle);
                 entry.Dirty = false;
             }
@@ -193,16 +285,22 @@ internal sealed class ShellEffects : IDisposable
         foreach (var entry in active.Values)
         {
             if (entry.Window.Surface != Surface.Taskbar) continue;
-            if (previewEntry is not null) { previewEntry = null; break; }
+            if (!ShellReader.IsPrimaryTaskbar(entry.Window.Handle)) continue;
             previewEntry = entry;
         }
-        var selectedRate = preferences.TaskbarPreviewRate;
+        var observedBar=previewEntry?.Window;
+        var selectedRate = preferences.GlobalFrameRate;
         if (selectedRate == 0 || previewEntry is not { Exposed: true } p ||
             !SplitTaskbarPreview.Supported(p.Window, preferences.Taskbar) ||
             !TaskbarCapturePolicy.CanShare(p.Window.Bounds, overflowBounds) ||
-            (controlGlintLayer is null && p.Controls.Any(control => control.Bounds.Contains(mouse))))
+            (controlGlintLayer is null && p.Window.Bounds.Contains(mouse)))
             previewEntry = null;
         var release = previewEntry;
+        bool barLive=splitPreview.ReadyFor(release?.Window,selectedRate,null);
+        splitPreview.Probe.Observe(observedBar,"Taskbar",selectedRate,preferences.Taskbar.Blur,barLive,
+            barLive?"Ready":release!=null?"等待就绪":observedBar==null?"未发现任务栏":
+            !SplitTaskbarPreview.Supported(observedBar,preferences.Taskbar)?"任务栏窗口或材质无效":
+            !TaskbarCapturePolicy.CanShare(observedBar.Bounds,overflowBounds)?"托盘采集冲突":"任务栏未露出或交互层未就绪");
         var splitOwnsTaskbar = splitPreview.Tick(release?.Window, selectedRate, now, () =>
         {
             if (release is null) return;
@@ -215,7 +313,7 @@ internal sealed class ShellEffects : IDisposable
         {
             try
             {
-                controlGlintLayer.PaintControlOnly(release.Window, release.Controls, preferences.Taskbar, mouse, release.Dirty);
+                controlGlintLayer.PaintInteraction(release.Window, release.Controls, preferences.Taskbar, mouse, release.Dirty);
                 release.Dirty = false;
             }
             catch (Exception error) when (error is System.ComponentModel.Win32Exception or
@@ -226,7 +324,8 @@ internal sealed class ShellEffects : IDisposable
                 controlGlintLayer = null;
             }
         }
-        else controlGlintLayer?.ClearControlOnly();
+        else controlGlintLayer?.ClearInteraction();
+        splitOwner = splitOwnsTaskbar ? observedBar?.Handle ?? splitOwner : IntPtr.Zero;
         return splitOwnsTaskbar;
     }
 

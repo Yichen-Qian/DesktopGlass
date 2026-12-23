@@ -2,17 +2,21 @@ using System.IO.MemoryMappedFiles;
 
 namespace DesktopGlass;
 
-// An appearance snapshot never owns or restarts a render schedule.
-internal readonly record struct PanelRenderProfile(int Opacity, int Blur, int Refraction, uint Tint)
+// One coherent render snapshot. Neither appearance nor a moving upper limit restarts a schedule.
+internal readonly record struct PanelRenderProfile(int Opacity, int Blur, int Refraction, uint Tint, int TopMargin = 0)
 {
+    // Material identifies a preset, not the renderer. User edits can turn
+    // a glass appearance into Custom without changing any optical values.
+    public static bool HasOptics(Appearance? appearance) => appearance is not null;
+
     public static PanelRenderProfile From(Appearance a) => new(
         100 - Math.Clamp(a.Transparency, 0, 100), Math.Clamp(a.Blur, 0, 30),
         Math.Clamp(a.Refraction, 0, 100), unchecked((uint)(a.Tint ?? 0)));
 
     // Mirrored by PanelAppearance.h. The lower half contains integer controls;
-    // the upper half carries ARGB exactly. Reserved bits stay zero.
+    // bits 19..24 hold the available top strip (0 = full). The upper half carries ARGB exactly.
     public long Word => unchecked((long)(((ulong)Tint << 32) |
-        ((ulong)Opacity << 12) | ((ulong)Refraction << 5) | (uint)Blur));
+        ((ulong)TopMargin << 19) | ((ulong)Opacity << 12) | ((ulong)Refraction << 5) | (uint)Blur));
 }
 
 // The private mapping is created before launch and owned by the child lifecycle.

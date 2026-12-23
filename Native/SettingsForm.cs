@@ -9,7 +9,8 @@ internal sealed partial class SettingsForm : Form
     private static readonly Color selection = Color.FromArgb(221, 232, 249);
     private static readonly Color accent = Color.FromArgb(40, 83, 145);
     private static readonly Color line = Color.FromArgb(217, 226, 238);
-    private static readonly string[] surfaceNames = ["任务栏", "开始菜单", "开始菜单展开文件夹", "隐藏托盘"];
+    private static readonly string[] surfaceNames = ["任务栏", "开始菜单", "展开文件夹", "隐藏托盘",
+        "系统面板", "搜索页", "右键与电源菜单", "应用跳转列表", "中/英右键", "输入法选择", "搜索页右键"];
     private readonly Label surfaceTitle, sharedSurfaces;
     private readonly ComboBox configurations;
     private readonly Button saveConfiguration, applyConfiguration;
@@ -22,26 +23,24 @@ internal sealed partial class SettingsForm : Form
 
     private readonly Func<Preferences> read;
     private readonly Action<Surface, Appearance> write;
-    private readonly Button[] surfaces = new Button[4];
+    private readonly Button[] surfaces = new Button[surfaceNames.Length];
     private static readonly Material[] presetMaterials = [Material.Clear, Material.Frost, Material.Contrast, Material.Glass];
     private readonly Button[] materials = new Button[presetMaterials.Length];
     private readonly Button[] colors = new Button[palette.Length];
     private readonly Button[] textOptions = new Button[3];
     private readonly FlowLayoutPanel textSettings;
     private readonly Button customColor;
-    private readonly (FlowLayoutPanel Row, Slider Slider, ValueField Number) transparency, blur, refraction, bodyOpacity;
+    private readonly (FlowLayoutPanel Row, Slider Slider, ValueField Number) transparency, blur, refraction, bodyOpacity, menuBlur;
     private readonly CheckBox startup;
-    private readonly FlowLayoutPanel ratePanel;
     private readonly ComboBox frameRate;
-    private readonly Label rateTitle;
-    private static readonly int[] previewRates = [0, 30, 60, 120, -1];
+    private static readonly int[] previewRates = [30, 60, 120];
     private readonly Func<bool> readStartup;
     private Surface surface;
     private bool refreshing;
 
     public SettingsForm(Func<Preferences> read, Action<Surface, Appearance> write,
         Func<bool> readStartup, Action<bool> writeStartup,
-        Action<Surface, int, Appearance> writeConfiguration, Action<Surface, int> writeFrameRate)
+        Action<Surface, int, Appearance> writeConfiguration, Action<int> writeFrameRate)
     {
         this.read = read;
         this.write = write;
@@ -94,7 +93,7 @@ internal sealed partial class SettingsForm : Form
         navigation.Controls.Add(startup);
         var tabs = new TableLayoutPanel
         {
-            Dock = DockStyle.Top, Height = 200, ColumnCount = 1, RowCount = surfaces.Length, Margin = Padding.Empty
+            Dock = DockStyle.Top, Height = 396, ColumnCount = 1, RowCount = surfaces.Length, Margin = Padding.Empty
         };
         tabs.ColumnStyles.Add(new(SizeType.Percent, 100));
         navigation.Controls.Add(tabs);
@@ -104,7 +103,7 @@ internal sealed partial class SettingsForm : Form
             tabs.RowStyles.Add(new(SizeType.Percent, 100f / surfaces.Length));
             surfaces[i] = Button(surfaceNames[i], () => { surface = target; RefreshValues(); });
             surfaces[i].Dock = DockStyle.Fill;
-            surfaces[i].Margin = new(0, 1, 0, 5);
+            surfaces[i].Margin = new(0, 1, 0, 1);
             surfaces[i].Font = new(Font.FontFamily, 10, FontStyle.Bold);
             surfaces[i].TextAlign = ContentAlignment.MiddleLeft;
             surfaces[i].Padding = new(7, 0, 0, 0);
@@ -168,6 +167,7 @@ internal sealed partial class SettingsForm : Form
 
         transparency = AddMeasure(left, "边缘透明度", "%", 100, (p, v) => p with { Transparency = v });
         refraction = AddMeasure(left, "边缘折射", "%", 100, (p, v) => p with { Refraction = v });
+        menuBlur = AddMeasure(left, "右键菜单模糊", "px", 30, (p, v) => p with { Blur = v }, Surface.SearchMenu);
         blur = AddMeasure(right, "模糊", "px", 30, (p, v) => p with { Blur = v });
         textSettings = new FlowLayoutPanel { AutoSize = true, FlowDirection = FlowDirection.TopDown,
             WrapContents = false, Margin = Padding.Empty };
@@ -186,32 +186,21 @@ internal sealed partial class SettingsForm : Form
         textSettings.Controls.Add(tones);
         right.Controls.Add(textSettings);
         bodyOpacity = AddMeasure(left, "底色不透明度", "%", 100, (p, v) => p with { BodyOpacity = v });
-        ratePanel = new FlowLayoutPanel { AutoSize = true, FlowDirection = FlowDirection.TopDown,
-            WrapContents = false, Margin = new(0, 4, 0, 0) };
-        rateTitle = Label("边缘折射帧率（实验）");
+        var ratePanel = new FlowLayoutPanel { AutoSize = true, WrapContents = false,
+            Anchor = AnchorStyles.Top | AnchorStyles.Right, Location = new(header.ClientSize.Width - 346, 5) };
+        var rateTitle = Label("全局帧率");
+        rateTitle.Margin = new(0, 6, 10, 0);
         ratePanel.Controls.Add(rateTitle);
-        frameRate = new ComboBox { Width = 190, DropDownStyle = ComboBoxStyle.DropDown, MaxLength = 14,
-            AccessibleName = "边缘折射帧率（实验）", Name = "TaskbarPreviewRate" };
-        frameRate.Items.AddRange(["原渲染（回退）", "30 帧", "60 帧", "120 帧", "跟随屏幕刷新率"]);
+        frameRate = new ComboBox { Width = 190, DropDownStyle = ComboBoxStyle.DropDownList,
+            AccessibleName = "全局帧率", Name = "GlobalFrameRate",
+            AccessibleDescription = "全局折射帧率，鼠标流光最多 60 帧" };
+        frameRate.Items.AddRange(["30 FPS", "60 FPS", "120 FPS"]);
         frameRate.SelectedIndexChanged += (_, _) =>
         {
-            if (!refreshing && frameRate.SelectedIndex >= 0) writeFrameRate(surface, previewRates[frameRate.SelectedIndex]);
-        };
-        void CommitTypedRate()
-        {
-            if (refreshing || surface is not (Surface.Taskbar or Surface.Start) || frameRate.SelectedIndex >= 0) return;
-            if (int.TryParse(frameRate.Text.Trim(), out var rate) && rate is >= 15 and <= 360) writeFrameRate(surface, rate);
-            else RefreshValues();
-        }
-        frameRate.Validated += (_, _) => CommitTypedRate();
-        frameRate.KeyDown += (_, args) =>
-        {
-            if (args.KeyCode != Keys.Enter) return;
-            args.SuppressKeyPress = true;
-            CommitTypedRate();
+            if (!refreshing && frameRate.SelectedIndex >= 0) writeFrameRate(previewRates[frameRate.SelectedIndex]);
         };
         ratePanel.Controls.Add(frameRate);
-        right.Controls.Add(ratePanel);
+        header.Controls.Add(ratePanel);
         var reset = Button("恢复默认", () => Change(_ => Preferences.Default.For(surface)));
         reset.Size = new(110, 38);
         reset.Margin = new(0, 8, 0, 0);
@@ -274,7 +263,7 @@ internal sealed partial class SettingsForm : Form
     }
 
     private (FlowLayoutPanel Row, Slider Slider, ValueField Number) AddMeasure(FlowLayoutPanel section, string name, string unit,
-        int maximum, Func<Appearance, int, Appearance> apply)
+        int maximum, Func<Appearance, int, Appearance> apply, Surface? owner = null)
     {
         var row = new FlowLayoutPanel { Height = 31, Width = 322, WrapContents = false, Margin = new(0, 3, 0, 0) };
         var label = Label(name);
@@ -307,20 +296,21 @@ internal sealed partial class SettingsForm : Form
         void Edit(int value)
         {
             if (refreshing) return;
-            var current = read().For(surface);
+            var target = owner ?? surface;
+            var current = read().For(target);
             var updated = apply(current, value);
             if (updated != current)
             {
                 updated = updated with
                     { Material = current.Material == Material.Glass ? Material.Glass : Material.Custom };
-                write(surface, updated);
+                write(target, updated);
             }
 
             refreshing = true;
             try
             {
                 Set((row, slider, number), value);
-                if (updated.Material != current.Material) RefreshMaterialSelection(updated.Material);
+                if (target == surface && updated.Material != current.Material) RefreshMaterialSelection(updated.Material);
             }
             finally { refreshing = false; }
         }
@@ -374,8 +364,16 @@ internal sealed partial class SettingsForm : Form
             surfaceTitle.Text = surfaceNames[(int)surface];
             sharedSurfaces.Text = surface switch
             {
-                Surface.Start => "共用设置 · 快速设置、媒体控件、通知、日历、搜索",
-                Surface.Tray => "共用设置 · 电源菜单、任务栏右键菜单、Win+X 快捷菜单",
+                Surface.Start => "开始主页 · 文件夹、右键与电源菜单单独设置",
+                Surface.Folder => "打开文件夹后的面板 · 右击文件夹请选「右键与电源菜单」",
+                Surface.Tray => "仅隐藏图标面板",
+                Surface.Panels => "快速设置及其子页、媒体控件、日历和通知",
+                Surface.Search => "右键菜单模糊与「搜索页右键」同步，设为 0 时只保留主页模糊",
+                Surface.Menu => "任务栏空白、网络、音量、时钟、Win+X、开始及系统面板右键、电源",
+                Surface.Jump => "右击任务栏应用图标",
+                Surface.Ime => "中/英右键及其子菜单",
+                Surface.Picker => "右击「拼」打开的输入法选择面板",
+                Surface.SearchMenu => "推荐和热门应用右键 · 模糊设为 0 时只保留主页模糊",
                 _ => ""
             };
             for (var i = 0; i < surfaces.Length; i++)
@@ -392,13 +390,16 @@ internal sealed partial class SettingsForm : Form
                 colors[i].FlatAppearance.BorderSize = palette[i].Color == value.Tint ? 2 : 1;
             }
             customColor.FlatAppearance.BorderSize = palette.Any(entry => entry.Color == value.Tint) ? 1 : 2;
-            ratePanel.Visible = surface is Surface.Taskbar or Surface.Start;
-            rateTitle.Text = surface == Surface.Start ? "开始／搜索／系统面板折射帧率（实验）" : "任务栏边缘折射帧率（实验）";
-            var rate = surface == Surface.Start ? read().PanelPreviewRate : read().TaskbarPreviewRate;
+            var rate = read().GlobalFrameRate;
             frameRate.SelectedIndex = Array.IndexOf(previewRates, rate);
-            if (frameRate.SelectedIndex < 0) frameRate.Text = rate.ToString();
-            textSettings.Visible = surface == Surface.Start;
-            var showBody = surface is Surface.Folder or Surface.Tray;
+            textSettings.Visible = surface.HasText();
+            var web = surface == Surface.SearchMenu;
+            transparency.Row.Controls[0].Text = web ? "菜单透光强度" : "边缘透明度";
+            refraction.Slider.Visible = refraction.Row.Visible = true;
+            blur.Slider.Visible = blur.Row.Visible = !web;
+            menuBlur.Slider.Visible = menuBlur.Row.Visible = web || surface == Surface.Search;
+            if (web || surface == Surface.Search) Set(menuBlur, read().For(Surface.SearchMenu).Blur);
+            var showBody = surface.HasBody();
             bodyOpacity.Slider.Visible = showBody;
             bodyOpacity.Row.Visible = showBody;
             foreach (var tone in Enum.GetValues<TextTone>())

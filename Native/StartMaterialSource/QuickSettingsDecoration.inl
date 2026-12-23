@@ -26,6 +26,24 @@ class QuickSettingsDecoration
         backButton = {};
     }
 public:
+    // Use the existing leases, including local tile/disabled/accent rules.
+    // No plate, control fills or selection visuals are created in this pass.
+    bool LabelsChanged() const { return !detailScope && foreground.Changed(); }
+    bool PrimeLabels(xaml::FrameworkElement const& plate, bool light)
+    {
+        if (detailScope && scope.get()) return false;
+        HIGHCONTRASTW contrast{sizeof(HIGHCONTRASTW)};
+        if (!SystemParametersInfoW(SPI_GETHIGHCONTRAST, sizeof(contrast), &contrast, 0) ||
+            (contrast.dwFlags & HCF_HIGHCONTRASTON)) return false;
+        if (scope.get() != plate)
+        {
+            Reset();
+            scope = winrt::make_weak(plate);
+            detailScope = false;
+        }
+        return foreground.Prime(plate, light);
+    }
+
     void Hide() noexcept { for (auto& rim : rims) rim.Hide(); }
     void Reset() noexcept
     {
@@ -306,8 +324,7 @@ private:
     void PaintRims(xaml::FrameworkElement const& plate, RECT const& bounds,
         float scale, bool lightInk)
     {
-        POINT mouse{};
-        GetCursorPos(&mouse);
+        auto mouse = glass_optics::GlintPoint();
         const winrt::Windows::Foundation::Numerics::float2 pointer{
             (mouse.x - bounds.left) / scale, (mouse.y - bounds.top) / scale};
         for (auto& entry : rims) try
@@ -324,7 +341,7 @@ private:
 
 public:
     void Paint(xaml::FrameworkElement const& plate, xaml::FrameworkElement const& start, bool detail,
-        std::optional<bool> ink, RECT const& bounds, float scale, ULONGLONG now)
+        std::optional<bool> ink, RECT const& bounds, float scale, ULONGLONG now, bool opening = false)
     {
         HIGHCONTRASTW contrast{sizeof(HIGHCONTRASTW)};
         if (!SystemParametersInfoW(SPI_GETHIGHCONTRAST, sizeof(contrast), &contrast, 0) ||
@@ -335,11 +352,12 @@ public:
             scope = winrt::make_weak(start);
             detailScope = detail;
         }
+        if (!opening || detail) foreground.EndOpening();
         const auto lightInk = ink.value_or(plate.ActualTheme() == xaml::ElementTheme::Dark);
         const bool refresh = now >= due || lastInk != lightInk;
         if (refresh)
         {
-            due = now + rebindIntervalMs;
+            due = now + (opening ? 34 : rebindIntervalMs);
             lastInk = lightInk;
             Bind(start, plate, detail, lightInk);
         }

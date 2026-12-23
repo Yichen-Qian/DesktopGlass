@@ -10,7 +10,7 @@ internal sealed class TrayApp : ApplicationContext
     private readonly NotifyIcon icon;
     private readonly Icon? trayIcon;
     private readonly ContextMenuStrip menu = new();
-    private readonly SettingsForm settings;
+    private SettingsForm? settings;
     private readonly ShellEffects effects;
     private readonly StartMaterialSession startMaterial, searchMaterial, taskbarMaterial, flyoutMaterial;
     private readonly System.Windows.Forms.Timer saveTimer = new() { Interval = 350 };
@@ -19,34 +19,26 @@ internal sealed class TrayApp : ApplicationContext
     private bool dirty;
     private bool sessionStopped;
 
-    public TrayApp(string path, EventWaitHandle quit, string originalSettings)
+    public TrayApp(string path, EventWaitHandle quit)
     {
         this.path = path;
-        preferences = PreferencesStore.Load(File.Exists(path) ? path : originalSettings);
-        settings = new(() => preferences, UpdateSettings, ReadStartup, UpdateStartup, SaveConfiguration, UpdatePreviewRate);
-        taskbarMaterial = new(preferences.Taskbar, ShellArea.Taskbar, inset: preferences.Tray, popup: preferences.Tray);
-        flyoutMaterial = new(preferences.Start, ShellArea.Flyouts, popup: preferences.Tray, panelRate: () => preferences.PanelPreviewRate);
-        effects = new(() => preferences, () => taskbarMaterial.NativeTaskbarReady);
-        startMaterial = new(preferences.Start, inset: preferences.Folder, popup: preferences.Tray, panelRate: () => preferences.PanelPreviewRate);
-        searchMaterial = new(preferences.Start, ShellArea.Search, panelRate: () => preferences.PanelPreviewRate);
-        menu.Items.Add("设置", null, (_, _) =>
-        {
-            settings.RefreshValues();
-            settings.Show();
-            settings.Activate();
-        });
+        preferences = PreferencesStore.Load(path);
+        int ReadRate() => preferences.GlobalFrameRate;
+        taskbarMaterial = new(preferences.Taskbar, ShellArea.Taskbar, inset: preferences.Tray, popup: preferences.For(Surface.Menu), panelRate: ReadRate);
+        flyoutMaterial = new(preferences.For(Surface.Panels), ShellArea.Flyouts, popup: preferences.For(Surface.Menu), panelRate: ReadRate);
+        effects = new(() => preferences, () => taskbarMaterial.NativeTaskbarReady, flyoutMaterial.OnForeground);
+        startMaterial = new(preferences.Start, inset: preferences.Folder, popup: preferences.For(Surface.Menu), panelRate: ReadRate);
+        searchMaterial = new(preferences.For(Surface.Search), ShellArea.Search, popup: preferences.For(Surface.SearchMenu), panelRate: ReadRate);
+        foreach (var group in new[] { Surface.Ime, Surface.Picker, Surface.Jump })
+            ApplyGroup(group, preferences.For(group));
+        menu.Items.Add("设置", null, (_, _) => ShowSettings());
         menu.Items.Add("退出", null, (_, _) => ExitThread());
         trayIcon = Icon.ExtractAssociatedIcon(Environment.ProcessPath!);
         icon = new NotifyIcon { Text = "桌面外观", Icon = trayIcon ?? SystemIcons.Application,
             ContextMenuStrip = menu, Visible = true };
         icon.MouseDoubleClick += (_, args) =>
         {
-            if (args.Button == MouseButtons.Left)
-            {
-                settings.RefreshValues();
-                settings.Show();
-                settings.Activate();
-            }
+            if (args.Button == MouseButtons.Left) ShowSettings();
         };
         saveTimer.Tick += (_, _) => Save();
         quitTimer.Tick += (_, _) =>
@@ -54,6 +46,17 @@ internal sealed class TrayApp : ApplicationContext
             if (quit.WaitOne(0)) ExitThread();
         };
         quitTimer.Start();
+    }
+
+    private void ShowSettings()
+    {
+        if (sessionStopped) return;
+        if (settings is null || settings.IsDisposed)
+            settings = new(() => preferences, UpdateSettings, ReadStartup, UpdateStartup, SaveConfiguration, UpdateGlobalRate);
+        else
+            settings.RefreshValues();
+        settings.Show();
+        settings.Activate();
     }
 
     private static string StartupCommand => $"\"{Environment.ProcessPath}\"";
@@ -74,7 +77,7 @@ internal sealed class TrayApp : ApplicationContext
         }
         catch (Exception error) when (error is UnauthorizedAccessException or IOException or System.Security.SecurityException)
         {
-            settings.RefreshValues();
+            settings?.RefreshValues();
             MessageBox.Show(settings, "无法保存开机启动设置。", "桌面外观", MessageBoxButtons.OK, MessageBoxIcon.Warning);
         }
     }
@@ -83,41 +86,41 @@ internal sealed class TrayApp : ApplicationContext
     {
         preferences = preferences.With(surface, update);
         effects.InvalidateMaterial(surface);
-        if (surface == Surface.Start)
-        {
-            startMaterial.SetAppearance(update);
-            searchMaterial.SetAppearance(update);
-            flyoutMaterial.SetAppearance(update);
-        }
-        else if (surface == Surface.Folder) startMaterial.SetInsetAppearance(update);
-        else if (surface == Surface.Tray)
-        {
-            taskbarMaterial.SetInsetAppearance(update);
-            taskbarMaterial.SetPopupAppearance(update);
-            startMaterial.SetPopupAppearance(update);
-            flyoutMaterial.SetPopupAppearance(update);
-        }
-        else taskbarMaterial.SetAppearance(update);
+        ApplyGroup(surface, update);
         dirty = true;
         saveTimer.Stop();
         saveTimer.Start();
     }
 
-    private void UpdatePreviewRate(Surface surface, int rate)
+    private void ApplyGroup(Surface surface, Appearance update)
     {
-        rate = SplitTaskbarPreview.ValidateRate(rate);
-        if (surface == Surface.Start)
+        switch (surface)
         {
-            if (preferences.PanelPreviewRate == rate) return;
-            preferences = preferences with { PanelPreviewRate = rate };
+            case Surface.Taskbar: taskbarMaterial.SetAppearance(update); break;
+            case Surface.Start: startMaterial.SetAppearance(update); break;
+            case Surface.Folder: startMaterial.SetInsetAppearance(update); break;
+            case Surface.Tray: taskbarMaterial.SetInsetAppearance(update); break;
+            case Surface.Panels: flyoutMaterial.SetAppearance(update); break;
+            case Surface.Search: searchMaterial.SetAppearance(update); break;
+            case Surface.SearchMenu: searchMaterial.SetPopupAppearance(update); break;
+            case Surface.Menu:
+                taskbarMaterial.SetPopupAppearance(update);
+                startMaterial.SetPopupAppearance(update);
+                flyoutMaterial.SetPopupAppearance(update);
+                break;
+            case Surface.Jump: flyoutMaterial.SetMenuGroup(surface, update); break;
+            case Surface.Ime:
+            case Surface.Picker: taskbarMaterial.SetMenuGroup(surface, update); break;
+            default: throw new ArgumentOutOfRangeException(nameof(surface));
         }
-        else if (surface == Surface.Taskbar)
-        {
-            if (preferences.TaskbarPreviewRate == rate) return;
-            preferences = preferences with { TaskbarPreviewRate = rate };
-            effects.InvalidateMaterial(surface);
-        }
-        else return;
+    }
+
+    private void UpdateGlobalRate(int rate)
+    {
+        rate = FrameCadence.Normalize(rate);
+        if (preferences.GlobalFrameRate == rate) return;
+        preferences = preferences with { GlobalFrameRate = rate };
+        effects.InvalidateMaterial(Surface.Taskbar);
         dirty = true;
         saveTimer.Stop();
         saveTimer.Start();
@@ -159,7 +162,7 @@ internal sealed class TrayApp : ApplicationContext
         searchMaterial.Dispose();
         taskbarMaterial.Dispose();
         flyoutMaterial.Dispose();
-        settings.Dispose();
+        settings?.Dispose();
     }
 
     protected override void Dispose(bool disposing)

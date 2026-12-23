@@ -4,19 +4,16 @@ internal sealed class TaskbarBodyEffects(Func<bool> nativeTaskbar) : IDisposable
 {
     private readonly Dictionary<IntPtr, NativeTranslucency> bodies = [];
 
-    public void Apply(Appearance appearance, IntPtr deferFallbackFor)
+    public void Apply(IntPtr deferFallbackFor)
     {
         if (nativeTaskbar())
         {
             Dispose();
             return;
         }
-        var opacity = appearance.Material switch
-        {
-            Material.Contrast => (byte)228,
-            Material.Frost => (byte)195,
-            _ => (byte)180
-        };
+        // This temporary AlphaOnly fallback affects the entire Explorer HWND including
+        // icons. Never map the optical edge slider to it. Native takeover removes it.
+        const byte opacity = 180;
         var taskbars = ShellReader.TaskbarHandles().Where(handle => handle != deferFallbackFor).ToHashSet();
         foreach (var stale in bodies.Keys.Where(handle => !taskbars.Contains(handle)).ToArray())
         {

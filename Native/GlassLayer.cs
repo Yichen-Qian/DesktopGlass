@@ -48,14 +48,8 @@ internal sealed class GlassLayer : NativeWindow, IDisposable
             Caption = interactionOnly ? "DesktopGlass.ControlGlintLayer" : "DesktopGlass.EdgeLayer", Style = unchecked((int)0x80000000),
             ExStyle = 0x80000 | 0x20 | 0x80 | 0x08000000 | 8 // layered, transparent, tool window, no activate, topmost
         });
-        // The independent interaction layer must not become input to the
-        // worker's BitBlt recapture of the lower taskbar.
-        if (interactionOnly && !SetWindowDisplayAffinity(Handle, 0x11))
-        {
-            var error = Marshal.GetLastWin32Error();
-            DestroyHandle();
-            throw new System.ComponentModel.Win32Exception(error);
-        }
+        // The live upper strip ends strictly above the taskbar. The lower
+        // seam is static. A clipped control glint cannot enter either source.
         memoryDc = CreateCompatibleDC(IntPtr.Zero);
         if (memoryDc == IntPtr.Zero)
         {
@@ -114,8 +108,8 @@ internal sealed class GlassLayer : NativeWindow, IDisposable
         var glint = finish == GlassFinish.Pointer && Rectangle.Inflate(box, reach, reach).Contains(mouse);
         if (window.Surface == Surface.Tray)
         {
-            if (glint) return PaintControlOnly(window, controls, appearance, mouse, rebuild);
-            ClearControlOnly();
+            if (glint) return PaintInteraction(window, controls, appearance, mouse, rebuild);
+            ClearInteraction();
             return false;
         }
         EnsureBitmap(box.Size);
@@ -161,15 +155,16 @@ internal sealed class GlassLayer : NativeWindow, IDisposable
         return true;
     }
 
-    internal bool PaintControlOnly(ShellWindow window, ShellControl[] controls, Appearance appearance,
+    internal bool PaintInteraction(ShellWindow window, ShellControl[] controls, Appearance appearance,
         Point mouse, bool rebuild)
     {
         var local = new Point(mouse.X - window.Bounds.Left, mouse.Y - window.Bounds.Top);
-        var clip = Rectangle.Intersect(new Rectangle(Point.Empty, window.Bounds.Size),
-            glints.Prepare(window, controls, local));
+        var control = glints.Prepare(window, controls, local);
+        var rim = GlassPainter.TaskbarGlintBounds(window, local);
+        var clip = control.IsEmpty ? rim : rim.IsEmpty ? control : Rectangle.Union(control, rim);
         if (clip.IsEmpty)
         {
-            ClearControlOnly();
+            ClearInteraction();
             return false;
         }
         var nextArea = new Rectangle(window.Bounds.Left + clip.Left, window.Bounds.Top + clip.Top, clip.Width, clip.Height);
@@ -181,6 +176,7 @@ internal sealed class GlassLayer : NativeWindow, IDisposable
         {
             graphics.Clear(Color.Transparent);
             graphics.TranslateTransform(-clip.Left, -clip.Top);
+            if (!rim.IsEmpty) GlassPainter.PaintTaskbarGlint(graphics, window, local, appearance);
             glints.Paint(graphics, appearance);
         }
         Present(window.Handle);
@@ -191,7 +187,7 @@ internal sealed class GlassLayer : NativeWindow, IDisposable
         return true;
     }
 
-    internal void ClearControlOnly()
+    internal void ClearInteraction()
     {
         if (!controlVisible && frame is null) return;
         Hide();
@@ -347,8 +343,6 @@ internal sealed class GlassLayer : NativeWindow, IDisposable
         public uint Flags;
         public DirtyRect* Dirty;
     }
-    [DllImport("user32.dll", SetLastError = true)]
-    private static extern bool SetWindowDisplayAffinity(IntPtr handle, uint affinity);
     [DllImport("user32.dll")] private static extern bool ShowWindow(IntPtr handle, int command);
     [DllImport("user32.dll")] private static extern bool GetWindowRect(IntPtr handle, out DirtyRect bounds);
     [DllImport("user32.dll", SetLastError = true)] private static extern unsafe bool UpdateLayeredWindowIndirect(

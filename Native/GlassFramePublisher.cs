@@ -4,12 +4,13 @@ using Microsoft.Win32.SafeHandles;
 
 namespace DesktopGlass;
 
-internal sealed class GlassFramePublisher(string packageFamily)
+internal sealed class GlassFramePublisher(string packageFamily, bool inset = false)
 {
     private SafeFileHandle? glassMapping;
     private IntPtr glassView;
     private string? glassMappingPath;
     private int glassSequence;
+    internal int Sequence => glassSequence;
 
     public int Publish(ReadOnlySpan<byte> frame)
     {
@@ -28,7 +29,7 @@ internal sealed class GlassFramePublisher(string packageFamily)
                     {
                         return -100 - Marshal.GetLastWin32Error();
                     }
-                    glassMappingPath = path + "\\" + wire.FrameMapName + NativeMaterial.Suffix;
+                    glassMappingPath = path + "\\" + wire.FrameMapName + NativeMaterial.Suffix + (inset ? ".Insets" : "");
                 }
                 finally { NativeMaterial.FreeSid(package); }
             }

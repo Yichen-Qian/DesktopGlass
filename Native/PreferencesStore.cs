@@ -23,15 +23,16 @@ internal static class PreferencesStore
                         Tint = LegacyInt(legacy, "FolderTint")
                     };
                 }
-                return new(value.Taskbar.Validated(), value.Start.Validated(), folder.Validated(),
+                return new Preferences(value.Taskbar.Validated(), value.Start.Validated(), folder.Validated(),
                     value.Tray?.Validated() ?? Preferences.Default.Tray)
                 {
-                    TaskbarPreviewRate = SplitTaskbarPreview.ValidateRate(value.TaskbarPreviewRate),
-                    PanelPreviewRate = SplitTaskbarPreview.ValidateRate(value.PanelPreviewRate),
+                    GlobalFrameRate = FrameCadence.Normalize(value.GlobalFrameRate),
+                    Groups = value.Groups,
+                    HasSearchMenuBlur = value.HasSearchMenuBlur,
                     Configurations = value.Configurations?.Where(pair => Enum.IsDefined(pair.Key) && pair.Value is not null)
                         .ToDictionary(pair => pair.Key, pair => pair.Value.Take(Preferences.ConfigurationLimit)
                             .Select(entry => entry?.Validated()).ToArray())
-                };
+                }.MigrateGroups();
             }
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException) { }

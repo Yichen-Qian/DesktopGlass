@@ -19,7 +19,10 @@
 #include "PopupTextTone.h"
 #include "SearchGlass.h"
 #include "ShellHost.h"
+#include "HostedBinding.h"
 #include "GlassFrameReader.h"
+#include "InsetFrames.h"
+#include "InsetPlane.h"
 #include "StartXamlTree.h"
 #include <algorithm>
 #include <array>
@@ -75,7 +78,7 @@ bool PanelBounds(xaml::FrameworkElement const& border, HWND relay, RECT& bounds,
         MonitorFromRect(&bounds, MONITOR_DEFAULTTONULL);
 }
 
-bool OverflowBounds(xaml::Controls::Border const& border, RECT& bounds, float& scale)
+bool OverflowBounds(xaml::Controls::Border const& border, RECT& bounds, float& scale, HWND* matched = nullptr)
 {
     if (!border || !border.IsLoaded() || border.Visibility() != xaml::Visibility::Visible) return false;
     const auto root = border.XamlRoot();
@@ -100,6 +103,7 @@ bool OverflowBounds(xaml::Controls::Border const& border, RECT& bounds, float& s
             std::abs(windowRect.bottom - windowRect.top - size.Height * scale) > 4 * scale) continue;
         bounds = {windowRect.left + std::lround(area.X * scale), windowRect.top + std::lround(area.Y * scale),
             windowRect.left + std::lround((area.X + area.Width) * scale), windowRect.top + std::lround((area.Y + area.Height) * scale)};
+        if (matched) *matched = window;
         return true;
     }
     return false;
@@ -144,17 +148,20 @@ struct Property
     bool searchDescendant = false;
     foundation::IInspectable original{nullptr};
     foundation::IInspectable applied{nullptr};
-    std::unique_ptr<glass_optics::Frame> optics;
+    std::shared_ptr<glass_optics::Frame> optics;
     std::unique_ptr<glass_optics::SurfaceBlur> blurLayer;
     Tone labelTone = Tone::Auto;
     LONG insetSequence = 0;
+    sub_rim::HostedBinding folderTrial;
+    sub_rim::MainPlate mainPlate;
+    bool lastFolderGpu{};
     RECT insetBounds{};
     glass_optics::Settings insetSettings{};
     POINT insetPointer{};
     std::vector<StateKey> stateKeys;
     bool observedStates = false;
 
-    void Restore(xaml::FrameworkElement const& control)
+    void Restore(xaml::FrameworkElement const& control, bool preserveBackdrop = false)
     {
         for (auto const& record : stateKeys)
         {
@@ -172,8 +179,10 @@ struct Property
         applied = nullptr;
         original = nullptr;
         optics.reset();
-        blurLayer.reset();
+        if (!preserveBackdrop) blurLayer.reset();
         labelTone = Tone::Auto;
+        mainPlate.Clear();
+        folderTrial.Clear(); lastFolderGpu = false;
         insetSequence = 0;
     }
 
@@ -253,7 +262,12 @@ struct Property
     {
         auto control = element.get();
         if (!control) return;
-        Restore(control);
+        const auto relay = FindRelay();
+        const auto priming = mode == Mode::ClearLight &&
+            ReadControl(relay, L"DesktopGlass.StartMaterial.PrimeFrostBody") == 1;
+        const auto ownsBackdrop = role == Role::Background && (Glass(mode) || priming);
+        const auto blur = ownsBackdrop ? std::clamp(ReadControl(relay, L"DesktopGlass.StartMaterial.Blur") - 1, 0, 30) : 0;
+        Restore(control, ownsBackdrop && blur > 0);
         if (mode == Mode::System) return;
         if (searchDescendant && !InSearchField(control)) return;
         // Keep the native search field readable until the sampled foreground is available.
@@ -265,6 +279,7 @@ struct Property
             return;
         }
 
+        if (ownsBackdrop && !ApplyBlur(control, static_cast<float>(blur), material_protocol::PanelRadius)) return;
         original = control.ReadLocalValue(property);
         if (role == Role::Overlay) applied = winrt::box_value(xaml::Visibility::Collapsed);
         else if (role == Role::Decoration || role == Role::GlassShadow) applied = winrt::box_value(0.0);
@@ -274,7 +289,8 @@ struct Property
         {
             xaml::Media::ImageBrush brush;
             brush.Stretch(xaml::Media::Stretch::Fill);
-            optics = std::make_unique<glass_optics::Frame>();
+
+            optics = std::make_shared<glass_optics::Frame>();
             applied = brush;
         }
         else if (mode == Mode::ClearLight || role == Role::ChromeFill || role == Role::FolderStroke ||
@@ -327,14 +343,15 @@ struct Property
 
     void PaintGlass(HWND relay, Mode mode, glass_optics::Backdrop const& source)
     {
-        if (role != Role::Background || !optics) return;
+        if (role != Role::Background) return;
+        if (!optics) Update(mode, Tone::Auto);
+        if (!optics) return;
         auto border = element.get().try_as<xaml::Controls::Border>();
         if (!border || border.ReadLocalValue(property) != applied) return;
         float scale = 1;
         RECT bounds{};
-        if (!PanelBounds(border, relay, bounds, scale)) return;
-        POINT pointer{};
-        GetCursorPos(&pointer);
+        if (!PanelBounds(border, relay, bounds, scale)) { if(blurLayer)blurLayer->Follow(nullptr,{}); mainPlate.Clear(); return; }
+        auto pointer = glass_optics::GlintPoint();
         const auto finish = static_cast<glass_optics::Finish>(static_cast<int>(mode) - static_cast<int>(Mode::Lens));
         const auto transparency = ReadControl(relay, L"DesktopGlass.StartMaterial.Transparency");
         const auto refraction = ReadControl(relay, L"DesktopGlass.StartMaterial.Refraction");
@@ -344,12 +361,15 @@ struct Property
             refraction ? (std::clamp(refraction, 1, 101) - 1) / 100.f : .8f,
             static_cast<float>(std::clamp(blur, 1, 31) - 1),
             static_cast<unsigned int>(ReadControl(relay, L"DesktopGlass.StartMaterial.Tint")), panelHitFill};
-        const auto separateEdge =
-            ReadControl(relay, L"DesktopGlass.StartMaterial.SeparateBlurEdge") == 1;
-        ApplyBlur(border, settings.blur, static_cast<float>(border.CornerRadius().TopLeft), separateEdge);
+        const auto gpuRim =
+            ReadControl(relay, L"DesktopGlass.StartMaterial.GpuRim") == 1;
+        // The edge worker replaces only the rim, never the full backdrop.
+        ApplyBlur(border, settings.blur, static_cast<float>(border.CornerRadius().TopLeft));
+        mainPlate.Update(border, bounds, ReadControl(relay, L"DesktopGlass.StartMaterial.RimRate") != 0, gpuRim, !SearchHost());
+        if(blurLayer)blurLayer->Follow(mainPlate.plane ? mainPlate.plane->window : nullptr,bounds);
         auto image = applied.as<xaml::Media::ImageBrush>();
         if (optics->Render(bounds, scale, static_cast<float>(border.CornerRadius().TopLeft) * scale,
-            pointer, finish, settings, source, true) &&
+            pointer, gpuRim ? glass_optics::Finish::PointerOnly : finish, settings, source, true) &&
             image.ImageSource() != optics->Bitmap())
         {
             image.ImageSource(optics->Bitmap());
@@ -357,7 +377,7 @@ struct Property
     }
 
     void PaintInset(HWND relay, xaml::FrameworkElement const& panel, RECT panelBounds, float scale,
-        glass_optics::Backdrop const& source, LONG sequence, Tone tone, POINT cursor)
+        glass_optics::Backdrop const& source, LONG sequence, Tone tone, POINT cursor, InsetFrames& frames, sub_rim::InsetPlane& tiles)
     {
         if (!InsetMaterial(role) || !optics) return;
         auto control = element.get();
@@ -383,24 +403,61 @@ struct Property
             glass_optics::Settings{.55f, preview ? .87f : .72f, .5f, 0, body};
         const auto pointer = expanded ? RimPointer(bounds, cursor, 78.f * scale) : POINT{};
         const auto radius = expanded ? material_protocol::PanelRadius : preview ? 5.f : size.Width * .5f;
+        bool folderGpu = false;
+        if (expanded && sub_rim::Armed(relay, sub_rim::Role::Folder))
+        {
+            const auto host = sub_rim::PanelWindow(bounds);
+            DWORD owner = 0;
+            if (host) GetWindowThreadProcessId(host, &owner);
+            folderGpu = folderTrial.Update(relay, owner == GetCurrentProcessId() ? host : HWND{}, bounds, sub_rim::Role::Folder,control);
+        }
+        else folderTrial.Clear();
+        // Keep the underlying Start app labels blurred before and after rim handoff.
         if (expanded) ApplyBlur(control, settings.blur, radius);
-        if (sequence == insetSequence && settings == insetSettings && EqualRect(&bounds, &insetBounds) &&
+        // First paint and changes to geometry or appearance stay on the original path.
+        if(preview && ReadControl(relay, L"DesktopGlass.StartMaterial.RimRate") && insetSequence && sequence && optics->Bitmap())
+        {
+            // Match the original XAML ImageBrush's inner border box. The
+            // aggregate surface is attached to the parent, not this border.
+            auto imageBounds=bounds;
+            if(auto tile=control.try_as<xaml::Controls::Border>(); tile &&
+                tile.BackgroundSizing()==xaml::Controls::BackgroundSizing::InnerBorderEdge) {
+                const auto d=tile.BorderThickness();
+                imageBounds={panelBounds.left+std::lround((size.X+d.Left)*scale),
+                    panelBounds.top+std::lround((size.Y+d.Top)*scale),
+                    panelBounds.left+std::lround((size.X+size.Width-d.Right)*scale),
+                    panelBounds.top+std::lround((size.Y+size.Height-d.Bottom)*scale)};
+            }
+            if(!IsRectEmpty(&imageBounds))folderGpu=tiles.Register(imageBounds);
+        }
+        if (preview && !folderGpu && !lastFolderGpu && ReadControl(relay, L"DesktopGlass.StartMaterial.RimRate") && insetSequence && sequence &&
+            settings == insetSettings && EqualRect(&bounds,&insetBounds) && optics->Bitmap())
+        {
+            frames.Add(bounds,[weak=std::weak_ptr(optics),bounds,scale,radius,settings](auto const& fresh) {
+                if (const auto frame=weak.lock())
+                    frame->Render(bounds,scale,radius*scale,{},glass_optics::Finish::Highlight,settings,fresh);
+            });
+            insetSequence=sequence;
+            return;
+        }
+        if (folderGpu == lastFolderGpu && sequence == insetSequence && settings == insetSettings && EqualRect(&bounds, &insetBounds) &&
             pointer.x == insetPointer.x && pointer.y == insetPointer.y) return;
-        const auto finish = expanded ? glass_optics::Finish::Tracking : glass_optics::Finish::Highlight;
+        const auto finish = folderGpu ? glass_optics::Finish::PointerOnly : expanded ? glass_optics::Finish::Tracking : glass_optics::Finish::Highlight;
         if (!optics->Render(bounds, scale, radius * scale, pointer, finish, settings, source)) return;
         auto image = applied.as<xaml::Media::ImageBrush>();
         if (image.ImageSource() != optics->Bitmap()) image.ImageSource(optics->Bitmap());
         insetSequence = sequence;
+        lastFolderGpu = folderGpu;
         insetBounds = bounds;
         insetSettings = settings;
         insetPointer = pointer;
     }
 
-    void ApplyBlur(xaml::FrameworkElement const& control, float amount, float radius, bool separateEdge = false)
+    bool ApplyBlur(xaml::FrameworkElement const& control, float amount, float radius)
     {
-        if (amount <= 0) { blurLayer.reset(); return; }
+        if (amount <= 0) { blurLayer.reset(); return true; }
         if (!blurLayer) blurLayer = std::make_unique<glass_optics::SurfaceBlur>();
-        blurLayer->Apply(control, static_cast<int>(amount), radius, separateEdge);
+        return blurLayer->Apply(control, static_cast<int>(amount), radius);
     }
 };
 
@@ -422,7 +479,9 @@ struct ThreadStyle
     ULONGLONG nextTaskbarTargets = 0;
     ULONGLONG nextTrayTargets = 0;
     winrt::weak_ref<xaml::Controls::Border> trayPanel;
+    popup_glass::StartBackdrop startBackdrop;
     glass_optics::Backdrop trayBackdrop;
+    sub_rim::Binding trayTrial;
     glass_optics::SurfaceBlur taskbarBlur;
     ULONGLONG nextTraySample = 0;
     Mode mode = Mode::System;
@@ -432,6 +491,8 @@ struct ThreadStyle
     ULONGLONG nextSample = 0;
     ULONGLONG nextTextRefresh = 0;
     GlassFrameReader frameReader;
+    InsetFrames insetFrames;
+    sub_rim::InsetPlane insets;
     bool folderWasOpen = false;
     Tone folderTone = Tone::Auto;
     ULONGLONG folderToneSince = 0;
@@ -511,11 +572,18 @@ struct ThreadStyle
         }
     }
 
-    void StyleSearch(HWND relay, Mode current, Tone tone, int x, int y, bool newDocument = false)
+    void StyleSearch(HWND relay, Mode current, Tone tone, int x, int y, bool newDocument = false,
+        search_glass::Viewport viewport = {})
     {
         searchPage.Apply(SearchPageEnabled(current), tone == Tone::Light,
             std::clamp(ReadControl(relay, L"DesktopGlass.StartMaterial.Blur") - 1, 0, 30),
-            ReadControl(relay, L"DesktopGlass.StartMaterial.Tint"), x, y, newDocument);
+            ReadControl(relay, L"DesktopGlass.StartMaterial.Tint"), x, y,
+            ReadControl(relay, L"DesktopGlass.StartMaterial.PopupTint"),
+            std::clamp(ReadControl(relay, L"DesktopGlass.StartMaterial.PopupTransparency") - 1, 0, 100),
+            ReadControl(relay, L"DesktopGlass.StartMaterial.PopupTextTone"),
+            std::clamp(ReadControl(relay, L"DesktopGlass.StartMaterial.PopupRefraction") - 1, 0, 100),
+            std::clamp(ReadControl(relay, L"DesktopGlass.StartMaterial.PopupBlur") - 1, 0, 30),
+            frameReader, viewport, newDocument);
     }
 
     void PaintSurfaces(HWND relay)
@@ -571,15 +639,17 @@ struct ThreadStyle
             RECT position{};
             float scale = 1;
             int webX = -1, webY = -1;
+            search_glass::Viewport viewport{};
             if (mode != Mode::System && PanelBounds(panel, relay, position, scale))
             {
-                POINT pointer{};
-                GetCursorPos(&pointer);
+                auto pointer = glass_optics::GlintPoint();
                 const auto x = (pointer.x - position.left) / scale;
                 const auto y = (pointer.y - position.top) / scale;
                 if (auto web = searchPage.view.get(); web && web.IsLoaded())
                 {
                     const auto origin = web.TransformToVisual(panel).TransformPoint({0, 0});
+                    viewport = search_glass::Viewport::From(position, scale, origin.X, origin.Y,
+                        web.ActualWidth(), web.ActualHeight());
                     webX = static_cast<int>(std::lround(x - origin.X));
                     webY = static_cast<int>(std::lround(y - origin.Y));
                 }
@@ -588,8 +658,34 @@ struct ThreadStyle
                     catch (...) { glint.Hide(); }
             }
             else for (auto& glint : glints) glint.Detach();
-            // Only pointer mapping needs panel geometry. Keep the palette across reopen.
-            StyleSearch(relay, mode, preferredTone, webX, webY);
+            // A document can be styled before layout. Only project rim pixels once the view has bounds.
+            StyleSearch(relay, mode, preferredTone, webX, webY, false, viewport);
+            if (ReadControl(relay, L"DesktopGlass.StartMaterial.RimRate") && viewport.scale>0) {
+                RECT box{};
+                const bool hasMenu=searchPage.MenuBounds(viewport,box);
+                if(hasMenu)insets.Register(box);
+                searchPage.direct=hasMenu && insets.Commit(relay,searchPage.view.get(),viewport.bounds,viewport.scale,searchPage.Radius());
+                if (hasMenu && !searchPage.direct)
+                    insetFrames.Add(box,[this,relay,viewport,box](auto const& fresh) {
+                        RECT current{};
+                        if (!searchPage.MenuBounds(viewport,current) || !EqualRect(&current,&box)) return;
+                        POINT p{}; GetCursorPos(&p);
+                        searchPage.live=&fresh;
+                        try {
+                            StyleSearch(relay,mode,preferredTone,
+                                int(std::lround((p.x-viewport.bounds.left)/viewport.scale)),
+                                int(std::lround((p.y-viewport.bounds.top)/viewport.scale)),false,viewport);
+                        } catch (...) { searchPage.live=nullptr;throw; }
+                        searchPage.live=nullptr;
+                    });
+            }
+            if (viewport.scale > 0 && webX >= 0 && webY >= 0)
+                glass_optics::TrackPointer([this,relay,viewport](POINT p) {
+                    const int x=int(std::lround((p.x-viewport.bounds.left)/viewport.scale));
+                    const int y=int(std::lround((p.y-viewport.bounds.top)/viewport.scale));
+                    if (!searchPage.MovePointer(x,y))
+                        StyleSearch(relay,mode,preferredTone,x,y,false,viewport);
+                });
             return;
         }
         for (auto const& property : properties)
@@ -600,8 +696,10 @@ struct ThreadStyle
             float scale = 1;
             RECT bounds{};
             if (!PanelBounds(border, relay, bounds, scale)) continue;
-            POINT cursor{};
-            GetCursorPos(&cursor);
+            if (border == startPanel.get() && property.blurLayer && property.applied &&
+                border.GetValue(property.property) == property.applied)
+                startBackdrop = {bounds, property.blurLayer->Strength()};
+            auto cursor = glass_optics::GlintPoint();
             bool modalOpen = false;
             RECT folderBounds{};
             for (auto& inset : properties)
@@ -612,11 +710,14 @@ struct ThreadStyle
                     const bool open = inset.role == Role::FolderPanel && control && control.IsLoaded() && control.XamlRoot() == border.XamlRoot() &&
                         control.ActualWidth() > 0 &&
                         !FindAncestor(control, [](auto const& parent) { return parent.Visibility() != xaml::Visibility::Visible; });
+                    if (!open) inset.folderTrial.Clear();
                     const auto insetTone = open && folderTone != Tone::Auto ? folderTone : preferredTone;
-                    inset.PaintInset(relay, border, bounds, scale, frameReader.Backdrop(), frameReader.Sequence(), insetTone, cursor);
+                    inset.PaintInset(relay, border, bounds, scale, frameReader.Backdrop(), frameReader.Sequence(), insetTone, cursor, insetFrames, insets);
                     if (open) { modalOpen = true; folderBounds = inset.insetBounds; }
                 } catch (...) {}
             }
+            if(!modalOpen)insets.Commit(relay,border,bounds,scale,-1,&property.mainPlate.group);
+            else insets.Clear();
             if (modalOpen && folderBounds.right > folderBounds.left && frameReader.Backdrop().Contains(folderBounds) &&
                 !ReadControl(relay, L"DesktopGlass.StartMaterial.TextTone"))
             {
@@ -671,8 +772,10 @@ struct ThreadStyle
         const auto panel = trayPanel.get();
         float scale = 1.f;
         RECT bounds{};
-        if (mode == Mode::System || !OverflowBounds(panel, bounds, scale))
+        HWND trayHwnd = nullptr;
+        if (mode == Mode::System || !OverflowBounds(panel, bounds, scale, &trayHwnd))
         {
+            trayTrial.Clear();
             nextTraySample = 0;
             trayBackdrop.pixels.clear();
             trayTargetMap.close();
@@ -680,6 +783,7 @@ struct ThreadStyle
             return;
         }
         const auto now = GetTickCount64();
+        const auto trayGpu = trayTrial.Update(relay, trayHwnd, bounds, sub_rim::Role::Overflow);
         if (now >= nextTraySample || !trayBackdrop.Contains(bounds))
         {
             RenewTaskbarControls(panel.XamlRoot().Content().try_as<xaml::FrameworkElement>());
@@ -691,8 +795,7 @@ struct ThreadStyle
             trayBackdrop.CaptureSmallRegion(region);
             nextTraySample = now + 145;
         }
-        POINT pointer{};
-        GetCursorPos(&pointer);
+        auto pointer = glass_optics::GlintPoint();
         for (auto& property : properties)
         {
             if (property.role != Role::TrayPanel || property.element.get() != panel || !property.optics || !property.applied) continue;
@@ -701,7 +804,7 @@ struct ThreadStyle
             const auto settings = InsetSettings(relay, true, darkBase);
             property.ApplyBlur(panel, settings.blur, material_protocol::PanelRadius);
             const auto image = property.applied.try_as<xaml::Media::ImageBrush>();
-            if (image && property.optics->Render(bounds, scale, material_protocol::PanelRadius * scale, pointer, glass_optics::Finish::Tracking,
+            if (image && property.optics->Render(bounds, scale, material_protocol::PanelRadius * scale, pointer, trayGpu ? glass_optics::Finish::PointerOnly : glass_optics::Finish::Tracking,
                 settings, trayBackdrop) && image.ImageSource() != property.optics->Bitmap())
                 image.ImageSource(property.optics->Bitmap());
         }
@@ -716,6 +819,9 @@ struct ThreadStyle
         timer.Interval(std::chrono::milliseconds(16));
         timer.Tick([this](auto const&, auto const&) {
             const auto relay = FindRelay();
+            glass_optics::BeginGlints(ReadControl(relay, L"DesktopGlass.StartMaterial.MotionRate"));
+            insetFrames.Begin(ReadControl(relay, L"DesktopGlass.StartMaterial.RimRate"));
+            insets.Begin();
             const auto next = GetMode(relay);
             const auto tone = GetTone(relay);
             if (!pollingInitialized && relay)
@@ -792,10 +898,11 @@ struct ThreadStyle
             if (mode != Mode::System || paintPopups || housekeeping)
             {
                 try {
+                    startBackdrop = {};
                     if (!FlyoutHost() && (mode != Mode::System || housekeeping)) PaintSurfaces(relay);
                     if (!SearchHost()) popup_glass::Update(paintPopups,
                         ReadPopupAppearance(relay, false), ReadPopupAppearance(relay, true),
-                        TaskbarHost() ? nullptr : &frameReader.Backdrop(), frameReader.Sequence());
+                        TaskbarHost() ? nullptr : &frameReader.Backdrop(), frameReader.Sequence(), startBackdrop);
                 } catch (...) { for (auto& glint : glints) glint.Hide(); }
             }
             if (mode != Mode::System)
@@ -813,12 +920,16 @@ struct ThreadStyle
                     try { property.PaintGlass(relay, mode, frameReader.Backdrop()); } catch (...) {}
                 }
             }
+            if(insets.next.empty())insets.Clear();
+            try { insetFrames.End(frameReader.Backdrop(),frameReader.Sequence()); } catch (...) {}
+            glass_optics::EndGlints();
         });
         timer.Start();
     }
 
     ~ThreadStyle()
     {
+        glass_optics::StopGlints();
         timer.Stop();
         frameReader.Close();
     }
@@ -1090,6 +1201,7 @@ struct Site : winrt::implements<Site, IObjectWithSite, IVisualTreeServiceCallbac
                 {
                     auto& page = styles->searchPage;
                     page.view = winrt::make_weak(web);
+                    page.ObserveMenu(web);
                     page.documentLoaded = web.DOMContentLoaded(winrt::auto_revoke,
                         [](auto const& sender, auto const&) noexcept { PrimeSearchPage(sender); });
                     PrimeSearchPage(web);

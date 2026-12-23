@@ -13,13 +13,14 @@ struct Appearance
 {
     float opacity, refraction;
     int blur, bodyOpacity, material, textTone;
-    unsigned int tint; bool separateBlurEdge = false;
+    unsigned int tint; bool gpuRim = false, controlOnly = false;
 };
 HWND InputSwitcherWindow() noexcept;
 void ObserveInputSwitcher(HWND window, winrt::Windows::UI::Xaml::FrameworkElement const& item);
 bool Relevant(Host host, std::wstring_view name, std::wstring_view type);
 void Observe(Host host, winrt::Windows::UI::Xaml::FrameworkElement const& element, bool early = false);
 void FindMenus(Host host, winrt::Windows::UI::Xaml::XamlRoot const& root);
+struct StartBackdrop { RECT bounds{}; int strength{}; };
 void Update(bool enabled, Appearance const& panel, Appearance const& popup, glass_optics::Backdrop const* screen,
-    long backdropSequence);
+    long backdropSequence, StartBackdrop start);
 }

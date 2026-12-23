@@ -2,7 +2,7 @@
 
 namespace popup_glass
 {
-enum class Placement { Missing, OccludedByInput, Visible };
+enum class Placement { Missing, OccludedByInput, Visible, CoveredJump };
 
 // Call only for an already identified, visible native host window.
 // Calendar and app-icon menus freeze even when the overlay intersects

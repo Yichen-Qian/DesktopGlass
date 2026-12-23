@@ -29,10 +29,7 @@ internal static class Program
         using var quit = new EventWaitHandle(false, EventResetMode.AutoReset, QuitEventName);
         var home = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "DesktopGlass");
         var original = Path.Combine(home, "settings.json");
-        var requestedPath = Environment.GetEnvironmentVariable("DESKTOPGLASS_SPLIT_TEST_SETTINGS");
-        var path = !string.IsNullOrWhiteSpace(requestedPath) && Path.IsPathFullyQualified(requestedPath)
-            ? requestedPath : original;
-        using var tray = new TrayApp(path, quit, original);
+        using var tray = new TrayApp(original, quit);
         Application.Run(tray);
     }
 }

@@ -1,13 +1,13 @@
 #include "GlassFrameReader.h"
 #include <utility>
 
-void GlassFrameReader::Read()
+void GlassFrameReader::Read(bool inset)
 {
     constexpr size_t capacity = material_protocol::MapHeaderBytes + material_protocol::MaxFrameBytes;
     if (!mappedPixels)
     {
         mapping.attach(CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0,
-            static_cast<DWORD>(capacity), material_protocol::FrameMapName));
+            static_cast<DWORD>(capacity), inset ? DG_FRAME_MAP_NAME DG_MATERIAL_SUFFIX L".Insets" : material_protocol::FrameMapName));
         if (!mapping) return;
         mappedPixels = MapViewOfFile(mapping.get(), FILE_MAP_READ, 0, 0, capacity);
         if (!mappedPixels) { mapping.close(); return; }

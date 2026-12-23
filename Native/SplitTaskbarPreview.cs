@@ -8,6 +8,7 @@ internal enum SplitTargetKind { Taskbar, Panel }
 
 internal sealed class SplitTaskbarPreview(SplitTargetKind kind) : IDisposable
 {
+    internal readonly FrameDiagnostics Probe = new();
     private Process? process;
     private EventWaitHandle? stop, go, prepared, ready;
     private readonly record struct Target(ShellWindow Window, int Rate, Rectangle? Exclusion);
@@ -22,19 +23,22 @@ internal sealed class SplitTaskbarPreview(SplitTargetKind kind) : IDisposable
     public bool Ready => !handoff.IsStopping && process is { HasExited: false } && ready!.WaitOne(0);
     public bool Busy => process is not null;
 
-    public static int ValidateRate(int value) => value is 0 or -1 || value is >= 15 and <= 360 ? value : 0;
+    public bool ReadyFor(ShellWindow? target, int rate, Rectangle? exclusion) =>
+        target is not null && current == new Target(target, rate, exclusion) && Ready;
+
 
     public static bool Supported(ShellWindow shell, Appearance appearance) =>
-        shell.Surface == Surface.Taskbar && shell.Bounds.Width == 3840 && shell.Bounds.Height == 60 &&
-        Math.Abs(shell.Scale - 1.25f) < .001f &&
-        appearance.Material == Material.Glass;
+        shell.Surface == Surface.Taskbar && shell.Bounds.Width>0 && shell.Bounds.Height>0 && shell.Handle!=IntPtr.Zero &&
+        shell.Scale>0 && float.IsFinite(shell.Scale) &&
+        PanelRenderProfile.HasOptics(appearance);
 
     public bool Tick(ShellWindow? next, int rate, long now, Action yieldLegacy, PanelRenderProfile? panelAppearance = null, Rectangle? exclusion = null)
     {
         if (process is not null && process.HasExited)
         {
+            Probe.Exit(process.ExitCode,handoff.IsStopping);
             Note($"exit,{process.ExitCode}");
-            retryAfter = handoff.RetryAfterExit(now);
+            retryAfter = handoff.RetryAfterExit(now, process.ExitCode, Probe.WorkerReason);
             Clear();
         }
         if (process is null)
@@ -45,7 +49,7 @@ internal sealed class SplitTaskbarPreview(SplitTargetKind kind) : IDisposable
         }
         if (handoff.IsStopping)
         {
-            if (handoff.Expired(now)) KillChild();
+            if (handoff.Expired(now)) {Probe.Event("停止超时"); KillChild();}
             return handoff.OwnsRim;
         }
         if (next is null || current != new Target(next, rate, exclusion))
@@ -59,7 +63,7 @@ internal sealed class SplitTaskbarPreview(SplitTargetKind kind) : IDisposable
             yieldLegacy();
             handoff.BeginHandoff(now);
             go!.Set();
-            Note("handoff");
+            Probe.Event("prepared 已发送 go，等待 ready");Note("handoff");
         }
         if (ready!.WaitOne(0))
         {
@@ -67,7 +71,7 @@ internal sealed class SplitTaskbarPreview(SplitTargetKind kind) : IDisposable
         }
         else if (handoff.Expired(now))
         {
-            Note("handoff_timeout");
+            Probe.Event("handoff_timeout 4500ms");Note("handoff_timeout");
             RequestStop(now);
         }
         return handoff.OwnsRim;
@@ -77,7 +81,7 @@ internal sealed class SplitTaskbarPreview(SplitTargetKind kind) : IDisposable
     {
         var dir = Path.Combine(AppContext.BaseDirectory, "TaskbarSplit");
         var path = Path.Combine(dir, "DesktopGlass.SplitRim.exe");
-        if (!File.Exists(path)) { retryAfter = now + StartRetryMs; return; }
+        if (!File.Exists(path)) { Probe.Event("缺少折射子进程文件");retryAfter = now + StartRetryMs; return; }
         var token = Guid.NewGuid().ToString("N");
         EventWaitHandle Create(string name) =>
             new(false, EventResetMode.ManualReset, "Local\\DesktopGlass.Split." + token + "." + name);
@@ -94,13 +98,15 @@ internal sealed class SplitTaskbarPreview(SplitTargetKind kind) : IDisposable
             process = p;
             current = new Target(target, rate, exclusion);
             handoff.Begin(now);
-            p.OutputDataReceived += (_, e) => { if (e.Data is { } line) Note(line); };
+            var childId=p.Id;
+            Probe.Attach(childId);
+            p.OutputDataReceived += (_, e) => { if (e.Data is { } line) { Probe.Output(childId,line);if(!line.StartsWith("dg_"))Note(line); } };
             p.BeginOutputReadLine();
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or
             System.ComponentModel.Win32Exception or InvalidOperationException)
         {
-            Note($"start_failed,{e.GetType().Name}");
+            Probe.Event("启动失败 "+e.GetType().Name);Note($"start_failed,{e.GetType().Name}");
             KillChild();
             Clear();
             retryAfter = now + StartRetryMs;
@@ -116,7 +122,7 @@ internal sealed class SplitTaskbarPreview(SplitTargetKind kind) : IDisposable
         {
             parent.ToString(CultureInfo.InvariantCulture), token,
             unchecked((ulong)target.Handle.ToInt64()).ToString(CultureInfo.InvariantCulture),
-            rate == -1 ? "display" : rate.ToString(CultureInfo.InvariantCulture)
+            rate.ToString(CultureInfo.InvariantCulture)
         };
         if (kind == SplitTargetKind.Taskbar) return args;
         void Bounds(Rectangle b)
@@ -127,6 +133,8 @@ internal sealed class SplitTaskbarPreview(SplitTargetKind kind) : IDisposable
         Bounds(target.Bounds);
         args.Add(owner.ToString(CultureInfo.InvariantCulture));
         if (exclusion is { } peer) Bounds(peer);
+        if (Enum.TryParse<RimTrialRole>(target.PlateId, out var role) && Enum.GetName(role) == target.PlateId)
+            args.Add("--sub=" + ((int)role).ToString(CultureInfo.InvariantCulture));
         return args;
     }
 
@@ -151,6 +159,7 @@ internal sealed class SplitTaskbarPreview(SplitTargetKind kind) : IDisposable
     }
     public void Dispose()
     {
+        Probe.End();
         stop?.Set();
         if (process is { } child)
         {

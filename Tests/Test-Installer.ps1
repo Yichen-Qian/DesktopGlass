@@ -13,6 +13,8 @@ public static class InstallerCost {
     [DllImport("msi.dll", CharSet=CharSet.Unicode, ExactSpelling=true)]
     public static extern uint MsiDoActionW(uint handle, string name);
     [DllImport("msi.dll", CharSet=CharSet.Unicode, ExactSpelling=true)]
+    public static extern uint MsiGetTargetPathW(uint handle, string name, System.Text.StringBuilder value, ref uint length);
+    [DllImport("msi.dll", CharSet=CharSet.Unicode, ExactSpelling=true)]
     public static extern uint MsiGetComponentStateW(uint handle, string component, out int installed, out int action);
     [DllImport("msi.dll")]
     public static extern uint MsiSetInternalUI(uint level, IntPtr owner);
@@ -29,12 +31,22 @@ function Test-Selection($desktop, $startup, [bool]$expectDesktop, [bool]$expectS
     try {
         if ($null -ne $desktop) { Require-OK ([InstallerCost]::MsiSetPropertyW($handle,'DG_DESKTOP_SHORTCUT',[string]$desktop)) 'Set desktop preference' }
         if ($null -ne $startup) { Require-OK ([InstallerCost]::MsiSetPropertyW($handle,'DG_START_WITH_WINDOWS',[string]$startup)) 'Set startup preference' }
+        $custom = Join-Path ([IO.Path]::GetTempPath()) 'DesktopGlass path test'
+        if ($null -ne $desktop) {
+            Require-OK ([InstallerCost]::MsiSetPropertyW($handle,'INSTALLFOLDER',$custom)) 'Choose custom directory'
+        }
         # Costing evaluates the component conditions without executing any installation action.
         foreach ($name in 'CostInitialize','FileCost','CostFinalize') {
             Require-OK ([InstallerCost]::MsiDoActionW($handle,$name)) $name
         }
         $expected = @{ DesktopGlassProgram=$true; DesktopGlassShortcut=$true;
                        DesktopGlassDesktopLink=$expectDesktop; DesktopGlassLogon=$expectStartup }
+        if ($null -ne $desktop) {
+            $value = [Text.StringBuilder]::new([int]1024)
+            $length = [uint32]$value.Capacity
+            Require-OK ([InstallerCost]::MsiGetTargetPathW($handle,'INSTALLFOLDER',$value,[ref]$length)) 'Read target path'
+            if ($value.ToString().TrimEnd('\') -ne $custom) { throw 'Installer ignored the selected directory.' }
+        }
         foreach ($name in $expected.Keys) {
             [int]$installed=0; [int]$action=0
             Require-OK ([InstallerCost]::MsiGetComponentStateW($handle,$name,[ref]$installed,[ref]$action)) "Component $name"

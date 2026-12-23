@@ -4,7 +4,7 @@ using System.Windows.Automation;
 
 namespace DesktopGlass;
 
-internal sealed record ShellWindow(IntPtr Handle, Surface Surface, Rectangle Bounds, float Scale, string Host);
+internal sealed record ShellWindow(IntPtr Handle, Surface Surface, Rectangle Bounds, float Scale, string Host, string? PlateId = null);
 internal sealed record ShellControl(Rectangle Bounds, string Class);
 
 internal static class ShellReader
@@ -57,14 +57,12 @@ internal static class ShellReader
     {
         var windows = new List<ShellWindow>();
         overflowBounds = [];
-        // Count all Explorer taskbars, including hidden ones, when deciding whether auto-hide applies.
         var taskbars = TaskbarHandles().ToArray();
-        autohideTaskbar = taskbars.Length == 1 ? ReadAutohideTaskbar(taskbars[0]) : null;
-        if (autohideTaskbar is null)
-        {
-            foreach (var handle in taskbars)
-                if (ReadVisibleTaskbar(handle) is { } taskbar) windows.Add(taskbar);
-        }
+        var primary = taskbars.FirstOrDefault(IsPrimaryTaskbar);
+        autohideTaskbar = primary == IntPtr.Zero ? null : ReadAutohideTaskbar(primary);
+        foreach (var handle in taskbars)
+            if (handle != autohideTaskbar?.Handle && ReadVisibleTaskbar(handle) is { } taskbar)
+                windows.Add(taskbar);
         foreach (var handle in WindowsOfClass("TopLevelWindowForOverflowXamlIsland"))
         {
             if (!IsVisibleAndUncloaked(handle) ||
@@ -87,9 +85,14 @@ internal static class ShellReader
 
     public static ShellWindow? ReadPrimaryTaskbarMaterial()
     {
-        var handles = TaskbarHandles().Take(2).ToArray();
-        if (handles.Length != 1) return null;
-        return ReadAutohideTaskbar(handles[0]) ?? ReadVisibleTaskbar(handles[0]);
+        var primary = TaskbarHandles().FirstOrDefault(IsPrimaryTaskbar);
+        return primary == IntPtr.Zero ? null : ReadAutohideTaskbar(primary) ?? ReadVisibleTaskbar(primary);
+    }
+
+    internal static bool IsPrimaryTaskbar(IntPtr handle)
+    {
+        var name = new System.Text.StringBuilder(64);
+        return GetClassName(handle, name, name.Capacity) > 0 && name.ToString() == "Shell_TrayWnd";
     }
 
     private static ShellWindow? ReadVisibleTaskbar(IntPtr handle)
@@ -157,11 +160,11 @@ internal static class ShellReader
                 var scale = Scale(handle);
                 if (bounds.IsEmpty || !double.IsFinite(bounds.Left) || !double.IsFinite(bounds.Top) ||
                     !double.IsFinite(bounds.Right) || !double.IsFinite(bounds.Bottom) ||
-                    bounds.Width < 240 * scale || bounds.Height < 240 * scale) continue;
+                    bounds.Width <= 0 || bounds.Height <= 0) continue;
                 var box = Rectangle.FromLTRB((int)Math.Floor(bounds.Left), (int)Math.Floor(bounds.Top),
                     (int)Math.Ceiling(bounds.Right), (int)Math.Ceiling(bounds.Bottom));
                 var screen = Screen.FromRectangle(box).Bounds;
-                if (!screen.Contains(box) || box.Width > screen.Width * .94 || box.Height > screen.Height * .95 ||
+                if (!PanelPreviewPolicy.HasExterior(box, screen) ||
                     !IsVisibleAndUncloaked(handle)) continue;
                 return new(handle, Surface.Start, box, scale, StartHost);
             }
@@ -199,6 +202,48 @@ internal static class ShellReader
         new PropertyCondition(AutomationElement.AutomationIdProperty, "ControlCenterRegion"),
         new PropertyCondition(AutomationElement.AutomationIdProperty, "MediaTransportControlsRegion"));
 
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, EntryPoint = "GetPropW")]
+    private static extern IntPtr GetPickerProperty(IntPtr window, string property);
+
+    internal static (ShellWindow? Surface, long Key) ReadSmallSurfaceTrial(RimTrialRole role, uint owner,
+        out ShellWindow? rejected,out string? rejection)
+    {
+        rejected=null;rejection=null;
+        var className = role switch
+        {
+            RimTrialRole.Pinyin => "Shell_InputSwitchTopLevelWindow",
+            RimTrialRole.Ime or RimTrialRole.ImeChild or RimTrialRole.Menu => "Xaml_WindowedPopupClass",
+            RimTrialRole.Overflow => "TopLevelWindowForOverflowXamlIsland",
+            _ => "Windows.UI.Core.CoreWindow"
+        };
+        var property = PickerRimGeometry.Prefix(role) + "Bounds";
+        ShellWindow? found = null;
+        long key = 0;
+        for (var h = FindWindowEx(IntPtr.Zero, IntPtr.Zero, className, null);
+            h != IntPtr.Zero; h = FindWindowEx(IntPtr.Zero, h, className, null))
+        {
+            if (OwnerProcessId(h) != owner || !IsVisibleAndUncloaked(h) || !GetWindowRect(h, out var ownerRect)) continue;
+            var stamp = GetPickerProperty(h, property).ToInt64();
+            // Only record host-authenticated claims. The diagnostic rectangle never reaches the renderer.
+            if(stamp==0)continue;
+            var dpi=GetDpiForWindow(h);
+            var monitor=Screen.FromHandle(h).Bounds;
+            if (dpi==0 || PickerRimGeometry.Read(stamp, ToRectangle(ownerRect), monitor, role) is not { } bounds){
+                var claimed=PickerRimGeometry.Decode(stamp);
+                rejected=new(h,Surface.Tray,claimed,Scale(h),"",role.ToString());
+                rejection=dpi==0?"无法读取 DPI":
+                    !ToRectangle(ownerRect).Contains(claimed)?"小菜单超出宿主范围":
+                    !monitor.Contains(claimed)?"小菜单超出显示器":"小菜单无安全采样区域";
+                continue;
+            }
+            if (found is not null){rejected=found;rejection="同一角色出现多个窗口";return default;}
+            found = new(h, role == RimTrialRole.Folder ? Surface.Folder : Surface.Tray, bounds, Scale(h),
+                role == RimTrialRole.Folder ? "StartMenuExperienceHost" : "explorer", role.ToString());
+            key = stamp;
+        }
+        return (found, key);
+    }
+
     public static ShellWindow[] ReadFlyoutPlates(ShellWindow? panel, uint owner)
     {
         if (panel is null || OwnerProcessId(panel.Handle) != owner ||
@@ -217,7 +262,7 @@ internal static class ShellReader
                 var box = Rectangle.FromLTRB((int)Math.Floor(rect.Left), (int)Math.Floor(rect.Top),
                     (int)Math.Ceiling(rect.Right), (int)Math.Ceiling(rect.Bottom));
                 if (!panel.Bounds.Contains(box)) return [];
-                visible.Add(panel with { Bounds = box });
+                visible.Add(panel with { Bounds = box, PlateId = value.AutomationId });
             }
             return visible.OrderBy(window => window.Bounds.Top).ToArray();
         }
@@ -225,7 +270,29 @@ internal static class ShellReader
             or System.ComponentModel.Win32Exception or UnauthorizedAccessException) { return []; }
     }
 
-    private static ShellWindow? ReadSystemPanel(IntPtr handle, uint connectedPid)
+    // A cold island can be anchored at the edge before it gets a width.
+    // Never use this work area as panel geometry or as a capture target for optics.
+    internal static Rectangle? OpeningWorkArea(IntPtr window)
+    {
+        if (!GetWindowRect(window, out var box) || box.Right - box.Left > 1) return null;
+        return FindOpeningEdge(new Point(box.Left, box.Top), Screen.AllScreens.Select(s => s.WorkingArea));
+    }
+
+    internal static Rectangle? FindOpeningEdge(Point origin, IEnumerable<Rectangle> areas)
+    {
+        Rectangle? candidate = null;
+        foreach (var area in areas)
+        {
+            if (origin.Y != area.Top || (origin.X != area.Right && origin.X != area.Left)) continue;
+            if (candidate.HasValue) return null; // shared monitor boundary
+            int width = Math.Min(area.Width, area.Height / 4);
+            candidate = new Rectangle(origin.X == area.Right ? area.Right - width : area.Left,
+                area.Top, width, area.Height);
+        }
+        return candidate;
+    }
+
+    internal static ShellWindow? ReadSystemPanel(IntPtr handle, uint connectedPid)
     {
         // A bound session already verified the host image and only accepts this process's frames.
         // Reject unrelated windows before the more expensive visibility and geometry queries.
@@ -293,11 +360,11 @@ internal static class ShellReader
             var field = search.Current.BoundingRectangle;
             var scale = Scale(handle);
             if (body.IsEmpty || field.IsEmpty || !double.IsFinite(body.Left + body.Right + body.Top + body.Bottom) ||
-                body.Width < 240 * scale || body.Height < 240 * scale) return null;
+                body.Width <= 0 || body.Height <= 0) return null;
             var margin = (int)Math.Round((body.Left - enclosing.Left + enclosing.Right - body.Right) / 2);
             var box = Rectangle.FromLTRB((int)Math.Round(body.Left), enclosing.Top + margin,
                 (int)Math.Round(body.Right), (int)Math.Round(body.Bottom));
-            if (margin < 0 || margin > 32 * scale || field.Top < box.Top || field.Bottom > body.Top ||
+            if (margin < 0 || !double.IsFinite(field.Top + field.Bottom) || field.Top < box.Top || field.Bottom > body.Top ||
                 !Screen.FromRectangle(box).Bounds.Contains(box)) return null;
             var panel = new ShellWindow(handle, Surface.Start, box, scale, SearchHost);
             var topInterior = new Point(box.Left + box.Width / 2, box.Top + (int)(16 * scale));
@@ -375,6 +442,25 @@ internal static class ShellReader
         return WindowsOfClass("Shell_InputSwitchTopLevelWindow").Any(window =>
             IsVisibleAndUncloaked(window) && GetWindowThreadProcessId(window, out var inputOwner) == thread &&
             inputOwner == owner);
+    }
+
+    // A nested popup may hide the centre. Check its host claim before
+    // looking for exposed parent pixels. Never bypass a foreign window.
+    internal static bool PanelExposed(ShellWindow panel)
+    {
+        var b = panel.Bounds;
+        var middle = new Point(b.Left + b.Width / 2, b.Top + b.Height / 2);
+        var obstacle = GetAncestor(WindowFromPoint(middle), 2);
+        if (obstacle == panel.Handle) return obstacle != IntPtr.Zero;
+        if (obstacle == IntPtr.Zero || !IsVisibleAndUncloaked(obstacle) ||
+            OwnerProcessId(obstacle) != OwnerProcessId(panel.Handle) ||
+            !GetWindowRect(obstacle, out var popup)) return false;
+        var name = new System.Text.StringBuilder(64);
+        if (GetClassName(obstacle,name,name.Capacity)==0 || name.ToString()!="Xaml_WindowedPopupClass") return false;
+        var stamp = GetPickerProperty(obstacle, PickerRimGeometry.Prefix(RimTrialRole.Menu) + "Bounds");
+        if (PickerRimGeometry.Read(stamp.ToInt64(),ToRectangle(popup),Screen.FromHandle(obstacle).Bounds,
+            RimTrialRole.Menu) is null) return false;
+        return PanelPreviewPolicy.ParentVisible(b,ToRectangle(popup),p => OwnsPoint(panel,p));
     }
 
     public static bool OwnsPoint(ShellWindow window, Point point) =>

@@ -1,14 +1,38 @@
 namespace DesktopGlass;
 
-internal enum Surface { Taskbar, Start, Folder, Tray }
+internal static class FrameCadence
+{
+    public const int Default = 60;
+    public static int Normalize(int fps) => fps is 30 or 60 or 120 ? fps : Default;
+    public static int Glint(int fps) => Math.Min(60, Normalize(fps));
+}
+
+internal enum Surface { Taskbar, Start, Folder, Tray, Panels, Search, Menu, Jump, Ime, Picker, SearchMenu }
+
+// Keep v186 ordinal values and slot keys stable. Only the initial profile is inherited.
+internal static class SurfaceGroups
+{
+    public static Surface Source(this Surface surface) => surface switch
+    {
+        Surface.Panels or Surface.Search or Surface.SearchMenu => Surface.Start,
+        Surface.Menu or Surface.Jump or Surface.Ime or Surface.Picker => Surface.Tray,
+        _ => surface
+    };
+
+    public static bool HasBody(this Surface s) => s == Surface.Folder || s.Source() == Surface.Tray;
+    public static bool HasText(this Surface s) => s.Source() == Surface.Start ||
+        (s.Source() == Surface.Tray && s != Surface.Tray);
+}
 internal enum Material { Clear, Frost, Contrast, Custom, Glass }
 internal enum TextTone { Auto, Light, Dark }
 
 internal sealed record Appearance(Material Material, int? Tint, int Transparency, int Blur, int Refraction,
     TextTone TextTone = TextTone.Auto, int BodyOpacity = 0)
 {
-    public static Appearance Preset(Surface surface, Material material) => (surface, material) switch
+    public static Appearance Preset(Surface surface, Material material) => (surface == Surface.SearchMenu ? surface : surface.Source(), material) switch
     {
+        (Surface.SearchMenu, Material.Glass) => new(material, null, 92, 3, 80),
+        (Surface.SearchMenu, _) => Preset(Surface.Start, material),
         (Surface.Taskbar, Material.Frost) => new(material, null, 86, 4, 72),
         (Surface.Start, Material.Frost) => new(material, null, 88, 7, 76),
         (Surface.Taskbar, Material.Contrast) => new(material, null, 88, 3, 58),
@@ -40,17 +64,52 @@ internal sealed record Appearance(Material Material, int? Tint, int Transparency
 
 internal sealed record Preferences(Appearance Taskbar, Appearance Start, Appearance Folder, Appearance Tray)
 {
+    public Dictionary<Surface, Appearance>? Groups { get; init; }
+
+    // Before v196 the serialized SearchMenu.Blur was unused. Preserve explicit
+    // zero after migration, including zero in a saved menu slot.
+    public bool HasSearchMenuBlur { get; init; }
+
+    public Preferences MigrateGroups()
+    {
+        var groups = new Dictionary<Surface, Appearance>();
+        var slots = Configurations is null ? null : new Dictionary<Surface, Appearance?[]>(Configurations);
+        foreach (var group in Enum.GetValues<Surface>())
+        {
+            var source = group.Source();
+            if (group == source) continue;
+            if (Groups?.TryGetValue(group, out var own) == true && own is not null)
+                groups[group] = own.Validated();
+            else
+            {
+                groups[group] = For(source) with { };
+                if (slots is not null && !slots.ContainsKey(group) && slots.TryGetValue(source, out var original))
+                    slots[group] = original.ToArray();
+            }
+        }
+        if (!HasSearchMenuBlur || Groups?.ContainsKey(Surface.SearchMenu) != true)
+        {
+            var initial = Appearance.Preset(Surface.SearchMenu, Material.Glass).Blur;
+            groups[Surface.SearchMenu] = groups[Surface.SearchMenu] with { Blur = initial };
+            if (slots?.TryGetValue(Surface.SearchMenu, out var menuSlots) == true)
+                slots[Surface.SearchMenu] = menuSlots.Select(a => a is null ? null : a with { Blur = initial }).ToArray();
+        }
+        return this with { Groups = groups, Configurations = slots, HasSearchMenuBlur = true };
+    }
+
     public const int ConfigurationLimit = 5;
-    public int TaskbarPreviewRate { get; init; }
-    public int PanelPreviewRate { get; init; }
+    public int GlobalFrameRate { get; init; } = FrameCadence.Default;
     public Dictionary<Surface, Appearance?[]>? Configurations { get; init; }
-    public static Preferences Default => new(Appearance.Preset(Surface.Taskbar, Material.Glass),
+    public static Preferences Default => new Preferences(Appearance.Preset(Surface.Taskbar, Material.Glass),
         Appearance.Preset(Surface.Start, Material.Glass), Appearance.Preset(Surface.Folder, Material.Glass),
-        Appearance.Preset(Surface.Tray, Material.Glass));
+        Appearance.Preset(Surface.Tray, Material.Glass)).MigrateGroups();
 
     public Appearance For(Surface surface) => surface switch
     {
-        Surface.Start => Start, Surface.Folder => Folder, Surface.Tray => Tray, _ => Taskbar
+        Surface.Start => Start, Surface.Folder => Folder, Surface.Tray => Tray, Surface.Taskbar => Taskbar,
+        _ when Groups?.TryGetValue(surface, out var group) == true => group,
+        _ when surface.Source() != surface => For(surface.Source()),
+        _ => throw new ArgumentOutOfRangeException(nameof(surface))
     };
 
     public Preferences With(Surface surface, Appearance appearance) => surface switch
@@ -58,7 +117,10 @@ internal sealed record Preferences(Appearance Taskbar, Appearance Start, Appeara
         Surface.Start => this with { Start = appearance },
         Surface.Folder => this with { Folder = appearance },
         Surface.Tray => this with { Tray = appearance },
-        _ => this with { Taskbar = appearance }
+        Surface.Taskbar => this with { Taskbar = appearance },
+        _ when surface.Source() != surface => this with
+            { Groups = new Dictionary<Surface, Appearance>(Groups ?? []) { [surface] = appearance } },
+        _ => throw new ArgumentOutOfRangeException(nameof(surface))
     };
 
     public Appearance? Saved(Surface surface, int index) =>

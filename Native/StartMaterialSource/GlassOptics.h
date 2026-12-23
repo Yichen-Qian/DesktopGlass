@@ -11,7 +11,7 @@ namespace glass_optics {
 
 inline constexpr unsigned int ClearHitFill = 0x03000000;
 
-enum class Finish { Lens, Highlight, Tracking };
+enum class Finish { Lens, Highlight, Tracking, PointerOnly };
 
 struct Settings
 {

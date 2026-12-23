@@ -11,6 +11,31 @@ internal static class BackdropCapture
         return s <= .04045f ? s / 12.92f : MathF.Pow((s + .055f) / 1.055f, 2.4f);
     }).ToArray();
 
+    // Eight vertical bands, from the host's interior before the slide-in.
+    // Use the very same sRGB weights as Backdrop::MeanBrightness. No image
+    // crosses the relay and no screen data is retained after the transition.
+    internal static ulong OpeningBands(Rectangle region)
+    {
+        int width = Math.Min(region.Width, 96);
+        if (width < 11 || region.Height < 8) return 0;
+        using var image = new Bitmap(width, region.Height, PixelFormat.Format32bppArgb);
+        using (var dc = Graphics.FromImage(image))
+            dc.CopyFromScreen(region.Left + (region.Width-width)/3, region.Top, 0, 0, image.Size);
+        ulong packed = 0;
+        for (int band = 0; band < 8; ++band)
+        {
+            double total = 0;
+            for (int j = 0; j < 7; ++j)
+            for (int i = 0; i < 11; ++i)
+            {
+                var c = image.GetPixel((2*i+1)*width/22, (14*band+2*j+1)*region.Height/112);
+                total += .2126*c.R + .7152*c.G + .0722*c.B;
+            }
+            packed |= (ulong)Math.Clamp((int)Math.Round(total / 77), 1, 255) << (8*band);
+        }
+        return packed;
+    }
+
     public static float? Sample(Rectangle region)
     {
         if (!CanSample(region)) return null;

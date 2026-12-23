@@ -1,8 +1,17 @@
 #pragma once
 struct TraySourceMask {
-    UINT begin=W,end=0;
+    UINT begin=UINT(W),end=0;
     bool unsafe=false;
     bool masked() const {return begin<end;}
+    // A new worker has no previous clean strip to hold under the tray.
+    // Seed only that span from the nearest exposed strip, never the popup.
+    UINT seedBegin() const {
+        if(unsafe || !masked() || end>W) return W;
+        const UINT width=end-begin;
+        if(begin>=width) return begin-width;
+        if(W-end>=width) return end;
+        return W;
+    }
     void merge(const TraySourceMask& other) {
         if(other.masked()){begin=std::min(begin,other.begin);end=std::max(end,other.end);}
         unsafe=unsafe||other.unsafe;
@@ -32,10 +41,13 @@ struct TraySourceMask {
 };
 
 inline bool traySourceMaskSelfTest(){
+    W=3840; H=40; outH=60;
     RECT bar{0,2100,3840,2160};
     TraySourceMask mask{};
     mask.cover(bar,{3357,1907,3650,2100});
-    if(mask.unsafe||mask.begin!=3357||mask.end!=3650)return false;
+    if(mask.unsafe||mask.begin!=3357||mask.end!=3650||mask.seedBegin()!=3064)return false;
+    if(TraySourceMask{0,400}.seedBegin()!=400 || TraySourceMask{0,UINT(W)}.seedBegin()!=W ||
+       TraySourceMask{200,300,true}.seedBegin()!=W || TraySourceMask{}.seedBegin()!=W)return false;
     mask.cover(bar,{0,1907,100,2050}); // entirely above sampler
     if(mask.begin!=3357||mask.end!=3650)return false;
     mask.cover(bar,{3500,2090,3550,2101});
@@ -48,8 +60,8 @@ struct TaskbarOpticsParams {
     int w,h,sw,sh,x,y;
     float scale,radius,opacity,refraction,blur;
     unsigned tint;
-    static constexpr TaskbarOpticsParams From(float scale,const PanelAppearance& p,int seedHeight=H){
-        return {W,outH,W,seedHeight,0,H,scale,16*scale,p.opacity/100.f,p.refraction/100.f,float(p.blur),p.tint};
+    static TaskbarOpticsParams From(float scale,const PanelAppearance& p){
+        return {W,outH,W,H,0,H,scale,16*scale,p.opacity/100.f,p.refraction/100.f,float(p.blur),p.tint};
     }
 };
 static_assert(sizeof(TaskbarOpticsParams)==48);

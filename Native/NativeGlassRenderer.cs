@@ -28,7 +28,7 @@ internal static class NativeGlassRenderer
 
     private static readonly object LoadGate = new();
     private static RenderFrame? renderer;
-    private static readonly bool GpuDisabled = Environment.GetEnvironmentVariable("DESKTOPGLASS_DISABLE_GPU") == "1";
+
     private static readonly Lazy<RenderFrame?> GpuRenderer = new(LoadGpuRenderer);
     private static int loggedBackends;
     private static long retryAfter;
@@ -51,7 +51,7 @@ internal static class NativeGlassRenderer
                 if (preferGpu)
                 {
                     var gpuClip = new Bounds(new Rectangle(Point.Empty, canvas.Size));
-                    var backend = !GpuDisabled && GpuRenderer.Value is { } gpu
+                    var backend = GpuRenderer.Value is { } gpu
                         ? gpu(output.Scan0, output.Stride, panelBounds, scale, radius, pointer, (int)finish,
                             optics, input.Scan0, input.Stride, captureBounds, gpuClip)
                         : 0;
@@ -91,7 +91,7 @@ internal static class NativeGlassRenderer
         if ((Interlocked.Or(ref loggedBackends, bit) & bit) != 0) return;
         var target = Environment.GetEnvironmentVariable("DESKTOPGLASS_GPU_LOG");
         if (string.IsNullOrWhiteSpace(target)) return;
-        var kind = backend switch { 1 => "GPU_DISCRETE", 2 => "GPU_INTEGRATED", _ => GpuDisabled ? "CPU_FORCED" : "CPU_FALLBACK" };
+        var kind = backend switch { 1 => "GPU_DISCRETE", 2 => "GPU_INTEGRATED", _ => "CPU_FALLBACK" };
         try { File.AppendAllText(target, $"{DateTime.Now:O} {kind}{Environment.NewLine}"); }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException or ArgumentException)
         {
