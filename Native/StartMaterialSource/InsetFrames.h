@@ -87,8 +87,7 @@ public:
         RECT next=items.front().bounds;
         for(auto const& entry:items) UnionRect(&next,&next,&entry.bounds);
         InflateRect(&next,26,26);
-        if(!IntersectRect(&next,&next,&source.bounds) || next.right-next.left>material_protocol::MaxFrameDimension ||
-           next.bottom-next.top>material_protocol::MaxFrameDimension){
+        if(!IntersectRect(&next,&next,&source.bounds) || !material_protocol::FitsFrame(next.right-next.left, next.bottom-next.top)){
             Pause();
             if(lastSequence!=sequence)Present(source);
             previous={};lastSequence=sequence;return;

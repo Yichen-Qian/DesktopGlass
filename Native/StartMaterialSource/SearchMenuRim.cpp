@@ -11,9 +11,11 @@ namespace search_glass {
 Viewport Viewport::From(RECT panel, float scale, double x, double y, double width, double height) noexcept
 {
     if (!std::isfinite(scale) || scale <= 0 || !(width >= 1 && height >= 1) || IsRectEmpty(&panel)) return {};
-    const auto limit = double(material_protocol::MaxFrameDimension);
-    if (!(std::abs(x)*scale <= limit && std::abs(y)*scale <= limit &&
-          width*scale <= limit && height*scale <= limit)) return {};
+    const auto w = double(panel.right) - panel.left, h = double(panel.bottom) - panel.top;
+    if (!(std::abs(x)*scale <= w && std::abs(y)*scale <= h &&
+          width*scale <= w+3 && height*scale <= h+3)) return {};
+    if (panel.left + x*scale < LONG_MIN || panel.top + y*scale < LONG_MIN ||
+        panel.left + (x+width)*scale > LONG_MAX-1. || panel.top + (y+height)*scale > LONG_MAX-1.) return {};
     auto left = panel.left + std::lround(x * scale);
     auto top = panel.top + std::lround(y * scale);
     return {{left, top, left + std::lround(width * scale), top + std::lround(height * scale)}, scale};
@@ -48,9 +50,9 @@ void MenuRim::Receive(std::wstring_view message)
         if (end != message.npos) message.remove_prefix(end+1);
     }
     auto [id, left, top, w, h, r] = fields;
-    const auto limit = material_protocol::MaxFrameDimension;
-    if (id < 1 || w <= 0 || h <= 0 || w > limit || h > limit ||
-        left > limit || top > limit || r > std::min(w,h)) { Reset(); return; }
+    // Coordinates are relative to the WebView. Bounds and Pending check
+    // containment against its live viewport before use.
+    if (id < 1 || !material_protocol::FitsPixels(w,h) || r > std::min(w,h)) { Reset(); return; }
     if (ticket != static_cast<unsigned>(id) || x!=left || y!=top || w!=width || h!=height || r!=radius)
     {
         Reset();

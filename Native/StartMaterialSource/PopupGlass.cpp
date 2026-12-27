@@ -3,6 +3,7 @@
 #include <dwmapi.h>
 #include <winrt/Windows.UI.Core.h>
 #include <winrt/Windows.UI.Xaml.Controls.h>
+#include <winrt/Windows.UI.Xaml.Documents.h>
 #include <winrt/Windows.UI.Xaml.Controls.Primitives.h>
 #include <winrt/Windows.Foundation.Collections.h>
 #include <winrt/Windows.UI.Xaml.Media.h>
@@ -562,7 +563,7 @@ ForegroundGroup LocalForeground(xaml::FrameworkElement const& item, float backdr
 
 struct TextColor
 {
-    winrt::weak_ref<xaml::FrameworkElement> element;
+    winrt::weak_ref<xaml::DependencyObject> element;
     xaml::DependencyProperty property{nullptr};
     winrt::Windows::Foundation::IInspectable original{nullptr};
     media::SolidColorBrush applied{nullptr};
@@ -582,7 +583,7 @@ class ForegroundBrushes
 {
     std::vector<TextColor> entries;
 
-    auto Find(xaml::FrameworkElement const& element, xaml::DependencyProperty const& property)
+    auto Find(xaml::DependencyObject const& element, xaml::DependencyProperty const& property)
     {
         return std::find_if(entries.begin(), entries.end(), [&](auto const& entry) {
             return entry.property == property && entry.element.get() == element;
@@ -606,7 +607,7 @@ public:
         std::erase_if(entries, [](auto const& entry) { return !entry.element.get(); });
     }
 
-    void Remove(xaml::FrameworkElement const& element, xaml::DependencyProperty const& property)
+    void Remove(xaml::DependencyObject const& element, xaml::DependencyProperty const& property)
     {
         if (auto found = Find(element, property); found != entries.end())
         {
@@ -616,7 +617,7 @@ public:
     }
 
     template<typename AllowNewBrush>
-    bool Apply(xaml::FrameworkElement const& element, xaml::DependencyProperty const& property,
+    bool Apply(xaml::DependencyObject const& element, xaml::DependencyProperty const& property,
         winrt::Windows::UI::Color color, bool preserveAlpha, AllowNewBrush const& allowNewBrush)
     {
         auto found = Find(element, property);
@@ -638,7 +639,7 @@ public:
         return true;
     }
 
-    void Apply(xaml::FrameworkElement const& element, xaml::DependencyProperty const& property,
+    void Apply(xaml::DependencyObject const& element, xaml::DependencyProperty const& property,
         winrt::Windows::UI::Color color)
     {
         Apply(element, property, color, false, [](auto const&, auto&) -> std::optional<double> { return 1.; });
@@ -1253,6 +1254,32 @@ unsigned int PanelBodyColor(Appearance const& appearance, bool dark, bool popup)
 float MixBodyBrightness(float sampled, unsigned int rgb, unsigned int alpha) noexcept;
 float PopupRimBrightness(glass_optics::Backdrop const& backdrop, RECT const& bounds, float scale) noexcept;
 
+// Inline runs are not visual children. Only lease their explicit neutral brushes.
+// Inherited runs follow TextBlock. Native links, bindings and accent ink stay native.
+void VisitInlineForeground(ForegroundBrushes& colors, xaml::Documents::InlineCollection const& inlines,
+    winrt::Windows::UI::Color ink, bool accent)
+{
+    namespace doc = xaml::Documents;
+    const auto property = doc::TextElement::ForegroundProperty();
+    for (auto const& part : inlines)
+    {
+        if (part.try_as<doc::Hyperlink>()) continue;
+        auto span = part.try_as<doc::Span>();
+        if (!span && !part.try_as<doc::Run>()) continue;
+        if (accent) colors.Remove(part, property);
+        else if (part.ReadLocalValue(property) != xaml::DependencyProperty::UnsetValue())
+            colors.Apply(part, property, ink, true, [](auto const& local, auto& color) -> std::optional<double> {
+                const auto brush = local.template try_as<media::SolidColorBrush>();
+                if (!brush || brush.Opacity() <= 0) return {};
+                const auto c = brush.Color();
+                if (!c.A || (std::max)({c.R,c.G,c.B}) - (std::min)({c.R,c.G,c.B}) > 28) return {};
+                color.A = c.A;
+                return brush.Opacity();
+            });
+        if (span) VisitInlineForeground(colors, span.Inlines(), ink, accent);
+    }
+}
+
 void VisitPopupForeground(ForegroundBrushes& textColors, xaml::DependencyObject const& node,
     bool lightText, float brightness, bool quickSettings, bool jumpList, unsigned& visited,
     int depth = 0, ForegroundGroup group = ForegroundGroup::Panel)
@@ -1276,7 +1303,8 @@ void VisitPopupForeground(ForegroundBrushes& textColors, xaml::DependencyObject 
         const auto ink = group == ForegroundGroup::Light ? lightInk :
             group == ForegroundGroup::Dark ? darkInk : panelInk;
         xaml::DependencyProperty property{nullptr};
-        if (element.try_as<panes::TextBlock>()) property = panes::TextBlock::ForegroundProperty();
+        const auto label = element.try_as<panes::TextBlock>();
+        if (label) property = panes::TextBlock::ForegroundProperty();
         else if (element.try_as<panes::RichTextBlock>()) property = panes::RichTextBlock::ForegroundProperty();
         else if (element.try_as<panes::ContentPresenter>()) property = panes::ContentPresenter::ForegroundProperty();
         else if (element.try_as<panes::MenuFlyoutItemBase>() ||
@@ -1289,6 +1317,7 @@ void VisitPopupForeground(ForegroundBrushes& textColors, xaml::DependencyObject 
         else if (element.try_as<panes::FontIcon>() || element.try_as<panes::SymbolIcon>() || element.try_as<panes::PathIcon>())
             property = panes::IconElement::ForegroundProperty();
         if (property) apply(element, property, ink, colored);
+        if (label) VisitInlineForeground(textColors, label.Inlines(), ink, colored);
         if (auto calendar = element.try_as<panes::CalendarView>(); calendar)
         {
             auto muted = ink;

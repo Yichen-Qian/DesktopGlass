@@ -26,7 +26,7 @@ class QuickSettingsInk
 
     struct InkPath
     {
-        bool tileGrid{}, disabled{}, visibleInk{}, activeTileStrip{}, slider{}, volume{}, darkSurface{}, underRow{}, wifiRow{};
+        bool tileGrid{}, disabled{}, visibleInk{}, activeTileStrip{}, slider{}, volume{}, darkSurface{}, underRow{}, wifiRow{}, offSwitch{};
     };
 
     static bool NeutralInk(media::Brush const& foreground)
@@ -97,6 +97,10 @@ class QuickSettingsInk
             property = xaml::Shapes::Shape::FillProperty();
         else if (path.volume && path.slider && name == L"HorizontalTrackRect" && e.try_as<xaml::Shapes::Rectangle>())
             property = xaml::Shapes::Shape::FillProperty();
+        if (path.offSwitch && e.try_as<xaml::Shapes::Shape>()) {
+            if (name==L"SwitchKnob" || name==L"Knob") property=xaml::Shapes::Shape::FillProperty();
+            else if (name==L"OuterBorder") property=xaml::Shapes::Shape::StrokeProperty();
+        }
         if (property) Ink(e, property, color, kept);
 
         // WLAN list template can supply ink from these slots even
@@ -194,8 +198,10 @@ class QuickSettingsInk
                     if (!path.tileGrid) return;
                     path.disabled = true;
                 }
-                // The switch itself carries state (track/thumb); leave it alone.
-                if (e.try_as<panes::ToggleSwitch>()) return;
+                if (const auto toggle=e.try_as<panes::ToggleSwitch>()) {
+                    if (!detail || !toggle.IsEnabled() || toggle.IsOn()) return;
+                    path.offSwitch=true;
+                }
                 const auto name = e.Name();
                 const auto cls = winrt::get_class_name(e);
                 if ((!path.wifiRow && detail && cls == L"NetworkUX.View.SettingsListViewItem") ||
@@ -251,9 +257,10 @@ class QuickSettingsInk
         // Virtualized rows sit below the page walk's depth limit. Start a
         // separate bounded walk here, then reuse tone selection per row.
         unsigned listBudget = 640;
-        budget = 720;
+        // A large expanded row must not consume the traversal budget for
+        // all later items. Keep list discovery bounded independently.
         const auto rows = [&](auto&& self, xaml::DependencyObject const& node, unsigned depth) -> void {
-            if (!node || !listBudget || !budget || depth > 26) return;
+            if (!node || !listBudget || depth > 26) return;
             --listBudget;
             if (auto e = node.try_as<xaml::FrameworkElement>())
             {
@@ -264,12 +271,15 @@ class QuickSettingsInk
                     if (auto row = e.try_as<panes::ListViewItem>(); row && row.IsEnabled() && row.ActualHeight() > 0)
                     {
                         bindRowRim(e);
+                        budget = 720;
+                        const bool localLight = ResolveSurfaceInk(e,lightInk);
+                        Ink(row, panes::Control::ForegroundProperty(), localLight ? light : dark, kept);
                         visit(visit, row, 0, {.visibleInk = true, .darkSurface = lightInk, .underRow = true, .wifiRow = true});
                     }
                     return;
                 }
             }
-            for (int i = 0, n = media::VisualTreeHelper::GetChildrenCount(node); i < n && listBudget && budget; ++i)
+            for (int i = 0, n = media::VisualTreeHelper::GetChildrenCount(node); i < n && listBudget; ++i)
                 self(self, media::VisualTreeHelper::GetChild(node, i), depth + 1);
         };
         rows(rows, list, 0);

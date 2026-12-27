@@ -46,7 +46,7 @@ internal static class BackdropCapture
     }
 
     private static bool CanSample(Rectangle region) =>
-        region.Width is >= Columns and <= 8192 && region.Height is >= Rows and <= 2048 &&
+        region.Width >= Columns && region.Height >= Rows &&
         (long)region.Width * region.Height <= 2048L * 2048;
 
     internal static float MeasureLuminance(Bitmap image) =>
@@ -113,8 +113,7 @@ internal static class BackdropCapture
             Screen.FromRectangle(panel.Bounds).Bounds);
         if (!region.Contains(panel.Bounds)) return default;
         var wire = MaterialWire.Current;
-        if (region.Width < wire.MinFrameDimension || region.Width > wire.MaxFrameDimension ||
-            region.Height < wire.MinFrameDimension || region.Height > wire.MaxFrameDimension) return default;
+        if (!wire.FitsFrame(region.Width, region.Height)) return default;
         using var image = new Bitmap(region.Width, region.Height, PixelFormat.Format32bppArgb);
         using (var graphics = Graphics.FromImage(image))
             graphics.CopyFromScreen(region.Location, Point.Empty, region.Size);

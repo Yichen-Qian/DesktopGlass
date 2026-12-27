@@ -1,4 +1,4 @@
-# DesktopGlass 2.0.7 架构
+# DesktopGlass v3 架构
 
 `Native/` 是正式产品源码；`src/GlassRuntime/` 是独立实验引擎，不参与构建。WinForms 管理配置、系统面板协调与背景采集，原生组件在相应 Shell 宿主内管理材质生命周期。
 

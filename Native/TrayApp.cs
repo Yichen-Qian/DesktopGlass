@@ -23,6 +23,7 @@ internal sealed class TrayApp : ApplicationContext
     {
         this.path = path;
         preferences = PreferencesStore.Load(path);
+        System.Diagnostics.Trace.TraceInformation($"DesktopGlass loaded rate={preferences.GlobalFrameRate}");
         int ReadRate() => preferences.GlobalFrameRate;
         taskbarMaterial = new(preferences.Taskbar, ShellArea.Taskbar, inset: preferences.Tray, popup: preferences.For(Surface.Menu), panelRate: ReadRate);
         flyoutMaterial = new(preferences.For(Surface.Panels), ShellArea.Flyouts, popup: preferences.For(Surface.Menu), panelRate: ReadRate);
@@ -137,9 +138,15 @@ internal sealed class TrayApp : ApplicationContext
     {
         saveTimer.Stop();
         if (!dirty) return;
-        try { PreferencesStore.Save(path, preferences); dirty = false; }
+        try
+        {
+            PreferencesStore.Save(path, preferences);
+            dirty = false;
+            System.Diagnostics.Trace.TraceInformation($"DesktopGlass saved rate={preferences.GlobalFrameRate}");
+        }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException)
         {
+            System.Diagnostics.Trace.TraceWarning($"DesktopGlass save failed {error.Message}");
             icon.ShowBalloonTip(4000, "桌面外观", "无法保存外观设置。", ToolTipIcon.Warning);
         }
     }

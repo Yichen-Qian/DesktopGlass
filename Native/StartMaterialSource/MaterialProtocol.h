@@ -21,6 +21,16 @@ inline constexpr int MapHeaderBytes = DG_MAP_HEADER_BYTES;
 inline constexpr int MinFrameDimension = DG_MIN_FRAME_DIMENSION;
 inline constexpr int MaxFrameDimension = DG_MAX_FRAME_DIMENSION;
 inline constexpr unsigned int MaxFrameBytes = FrameHeaderBytes + 4u * MaxFrameDimension * MaxFrameDimension;
+// This map is tightly packed BGRA, with no per-row square padding.
+constexpr bool FitsPixels(int width, int height) noexcept
+{
+    return width > 0 && height > 0 &&
+        static_cast<long long>(width) * height <= (MaxFrameBytes - FrameHeaderBytes) / 4;
+}
+constexpr bool FitsFrame(int width, int height) noexcept
+{
+    return width >= MinFrameDimension && height >= MinFrameDimension && FitsPixels(width, height);
+}
 inline constexpr wchar_t TaskbarMapName[] = L"Local\\DesktopGlass." DG_TASKBAR_MAP_NAME DG_MATERIAL_SUFFIX;
 inline constexpr wchar_t TrayMapName[] = L"Local\\DesktopGlass." DG_TRAY_MAP_NAME DG_MATERIAL_SUFFIX;
 inline constexpr int TargetCapacity = DG_TARGET_CAPACITY;

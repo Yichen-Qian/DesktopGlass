@@ -34,22 +34,14 @@ double ms(){LARGE_INTEGER a,b;QueryPerformanceCounter(&a);QueryPerformanceFreque
 struct Win{HWND h;~Win(){if(h)DestroyWindow(h);}};
 struct Handle{HANDLE v;~Handle(){if(v)CloseHandle(v);}};
 struct Cancel{};
+// Explicit end of a window/layout generation, distinct from GPU failure.
+struct GenerationEnded{};
+constexpr int generationEnded=8;
 LRESULT CALLBACK layerWindow(HWND h,UINT m,WPARAM w,LPARAM l){
     if(m==WM_NCHITTEST)return HTTRANSPARENT;
     if(m==WM_MOUSEACTIVATE)return MA_NOACTIVATE;
     return DefWindowProcW(h,m,w,l);
 }
-struct Frame {
-    IDXGIOutputDuplication* dup;
-    ComPtr<IDXGIResource> data;
-    DXGI_OUTDUPL_FRAME_INFO info{};
-    bool ok=false;
-    Frame(IDXGIOutputDuplication* d,UINT timeout):dup(d){
-        auto hr=dup->AcquireNextFrame(timeout,&info,&data);
-        if(hr!=DXGI_ERROR_WAIT_TIMEOUT){check(hr,"AcquireNextFrame");ok=true;}
-    }
-    ~Frame(){if(ok)dup->ReleaseFrame();}
-};
 // Keep the same shader source and optimization, but never compile it in the reveal path.
 template<size_t V, size_t P>
 static auto makeRimShaders(ID3D11Device* dev, const BYTE (&vertex)[V], const BYTE (&pixel)[P]) {
@@ -70,23 +62,6 @@ static void verifyRimShaders() {
     printf("embedded_panel_shader_create_ms,%.3f\n",ms()-panelBegin);
 }
 bool hit(const RECT&a,const RECT&b){return a.left<b.right&&a.right>b.left&&a.top<b.bottom&&a.bottom>b.top;}
-bool intersects(Frame& f,const RECT& box,std::vector<RECT>& dirty,std::vector<DXGI_OUTDUPL_MOVE_RECT>& moves){
-    if(!f.info.LastPresentTime.QuadPart) return false;
-    const auto bytes=f.info.TotalMetadataBufferSize;
-    if(!bytes) return true; // be conservative when a desktop update has no region metadata
-    dirty.resize((bytes+sizeof(RECT)-1)/sizeof(RECT));
-    moves.resize((bytes+sizeof(DXGI_OUTDUPL_MOVE_RECT)-1)/sizeof(DXGI_OUTDUPL_MOVE_RECT));
-    UINT n=0;
-    if(FAILED(f.dup->GetFrameDirtyRects(bytes,dirty.data(),&n))) return true;
-    for(UINT i=0;i<n/sizeof(RECT);++i)if(hit(box,dirty[i]))return true;
-    if(FAILED(f.dup->GetFrameMoveRects(bytes,moves.data(),&n))) return true;
-    for(UINT i=0;i<n/sizeof(DXGI_OUTDUPL_MOVE_RECT);++i){
-        auto& m=moves[i]; auto& d=m.DestinationRect;
-        RECT src{m.SourcePoint.x,m.SourcePoint.y,m.SourcePoint.x+d.right-d.left,m.SourcePoint.y+d.bottom-d.top};
-        if(hit(box,d)||hit(box,src))return true;
-    }
-    return false;
-}
 const char* deltaHlsl=R"(
 Texture2D<float4> oldPixels:register(t0);
 Texture2D<float4> newPixels:register(t1);
@@ -242,6 +217,10 @@ struct TraceFrames {
         last=ms();
     }
     void tick(){if(used && ms()-last>125.)flush();}
+    void source(UINT64 stamp){
+        if(used>8100)flush();
+        used+=sprintf_s(data+used,sizeof(data)-used,"t%llu ",stamp);
+    }
     void mark(char tag){
         LARGE_INTEGER at{};QueryPerformanceCounter(&at);
         if(used>8100)flush();
@@ -253,8 +232,12 @@ static TraceFrames trace;
 static void reason(const char* stage){printf("dg_reason,%s\n",stage);fflush(stdout);}
 
 #include "FixedRim.h"
+#include "DesktopReader.h"
 #include "PanelRim.h"
 
+static bool shellBar(const wchar_t* cls,DWORD pid,DWORD shellPid){
+    return shellPid && pid==shellPid && (!wcscmp(cls,L"Shell_TrayWnd")||!wcscmp(cls,L"Shell_SecondaryTrayWnd"));
+}
 int live(DWORD parent,const wchar_t* token,HWND taskbar,const char* selected,const RECT* panel=nullptr,DWORD panelPid=0,const RECT* peer=nullptr,int subRole=-1){
     for(auto t=token;*t;++t)if(!iswxdigit(*t))return 2;
     if(wcslen(token)!=32)return 2;
@@ -268,41 +251,41 @@ int live(DWORD parent,const wchar_t* token,HWND taskbar,const char* selected,con
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     RECT shown{}; wchar_t k[48]{};
     DWORD initialPid=0;GetWindowThreadProcessId(taskbar,&initialPid);
+    DWORD shellPid=0;
+    if(!panel)GetWindowThreadProcessId(GetShellWindow(),&shellPid);
     if(!GetClassNameW(taskbar,k,48)||
         (panel?(panelPid==0||initialPid!=panelPid||
             (wcscmp(k,L"Windows.UI.Core.CoreWindow")&&wcscmp(k,L"TopLevelWindowForOverflowXamlIsland")&&wcscmp(k,L"Shell_InputSwitchTopLevelWindow")&&wcscmp(k,L"Xaml_WindowedPopupClass")))
-        :wcscmp(k,L"Shell_TrayWnd")!=0)||
+        :!shellBar(k,initialPid,shellPid))||
         !GetWindowRect(taskbar,&shown)||IsRectEmpty(&shown)||
         !GetDpiForWindow(taskbar)){reason("host_class_pid_monitor_geometry_dpi");return 4;}
-    const HMONITOR monitor=MonitorFromWindow(taskbar,MONITOR_DEFAULTTONULL);
+    const HMONITOR monitor=MonitorFromRect(panel ? panel : &shown,MONITOR_DEFAULTTONULL);
     const wchar_t* subPlateClaim = subRole >= 0 ? sub_rim::keys[subRole].bounds : nullptr;
     const HANDLE subPlateWord = panel && subPlateClaim ? reinterpret_cast<HANDLE>(sub_rim::Pack(*panel)) : nullptr;
-    if (subPlateClaim && (!subPlateWord || GetPropW(taskbar, subPlateClaim) != subPlateWord)) {reason("claim_missing");return 4;}
+    if (subPlateClaim && !subPlateWord) {reason("claim_invalid");return 4;}
+    // A layout revision during launch invalidates this generation, not the renderer.
+    if (subPlateClaim && GetPropW(taskbar, subPlateClaim) != subPlateWord) {reason("claim_missing");return generationEnded;}
 
     auto guardTaskbar=[&]{
-        if (subPlateClaim && GetPropW(taskbar, subPlateClaim) != subPlateWord){reason("claim_changed");throw Cancel{};}
+        if (subPlateClaim && GetPropW(taskbar, subPlateClaim) != subPlateWord){reason("claim_changed");throw GenerationEnded{};}
         MSG l;while(PeekMessageW(&l,nullptr,0,0,PM_REMOVE)){if(l.message==WM_QUIT)throw Cancel{};TranslateMessage(&l);DispatchMessageW(&l);}
-        RECT r{};if(WaitForSingleObject(stop.v,0)==WAIT_OBJECT_0||WaitForSingleObject(parentGone.v,0)==WAIT_OBJECT_0||
-            !IsWindowVisible(taskbar)||!GetWindowRect(taskbar,&r)||!EqualRect(&shown,&r)){reason(WaitForSingleObject(stop.v,0)==WAIT_OBJECT_0?"stop_requested":WaitForSingleObject(parentGone.v,0)==WAIT_OBJECT_0?"parent_exit":!IsWindowVisible(taskbar)?"window_hidden":"window_rect_changed");throw Cancel{};}
+        if(WaitForSingleObject(stop.v,0)==WAIT_OBJECT_0){reason("stop_requested");throw Cancel{};}
+        if(WaitForSingleObject(parentGone.v,0)==WAIT_OBJECT_0){reason("parent_exit");throw Cancel{};}
+        DWORD livePid=0;
+        if(!GetWindowThreadProcessId(taskbar,&livePid)||livePid!=initialPid){
+            reason("window_owner_lost");throw Cancel{};
+        }
+        if(!IsWindowVisible(taskbar)){reason("window_hidden");throw GenerationEnded{};}
+        RECT r{};
+        if(!GetWindowRect(taskbar,&r)){reason("window_bounds_unavailable");throw Cancel{};}
+        if(!EqualRect(&shown,&r)){reason("window_rect_changed");throw GenerationEnded{};}
     };
     int fieldX=0,fieldY=0;
         ComPtr<IDXGIFactory2> factory;check(CreateDXGIFactory1(IID_PPV_ARGS(&factory)),"factory");
-        ComPtr<IDXGIAdapter1> adapter; ComPtr<IDXGIOutput> output;
-        DXGI_OUTPUT_DESC desc{};
-        for(UINT a=0;!output;++a){
-            ComPtr<IDXGIAdapter1> candidate;
-            HRESULT hr=factory->EnumAdapters1(a,&candidate);
-            if(hr==DXGI_ERROR_NOT_FOUND) break;
-            check(hr,"EnumAdapters1");
-            for(UINT o=0;;++o){
-                ComPtr<IDXGIOutput> tmp;hr=candidate->EnumOutputs(o,&tmp);
-                if(hr==DXGI_ERROR_NOT_FOUND)break;
-                check(hr,"EnumOutputs");check(tmp->GetDesc(&desc),"output");
-                if(desc.AttachedToDesktop&&desc.Monitor==monitor){adapter=candidate;output=tmp;break;}
-            }
-        }
-        if(!output)throw std::runtime_error("monitor_adapter_not_found");
-        if(desc.Rotation!=DXGI_MODE_ROTATION_IDENTITY)throw std::runtime_error("unsupported_rotated_source_coordinates");
+        desktop_feed::Route route;
+        check(desktop_feed::resolve(factory.Get(),monitor,route),"monitor_adapter_not_found");
+        const auto& adapter=route.adapter;
+        const auto& desc=route.desc;
         const RECT mon=desc.DesktopCoordinates;
         if(!panel){
             W=shown.right-shown.left;outH=shown.bottom-shown.top;
@@ -314,12 +297,11 @@ int live(DWORD parent,const wchar_t* token,HWND taskbar,const char* selected,con
         }
         RECT box{fieldX-mon.left,fieldY-mon.top,fieldX-mon.left+LONG(W),fieldY-mon.top+LONG(H)};
         const auto requested=Rate::resolve(selected);
-        ComPtr<IDXGIOutput6> o6; DXGI_OUTPUT_DESC1 col{};
-        if(FAILED(output.As(&o6))||FAILED(o6->GetDesc1(&col))||col.ColorSpace!=DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709)throw std::runtime_error("unsupported_or_unknown_output_color_space_SDR_required");
+        check(desktop_feed::checkSDR(route.output.Get()),"unsupported_or_unknown_output_color_space_SDR_required");
         ComPtr<ID3D11Device> dev;ComPtr<ID3D11DeviceContext> ctx;
         check(D3D11CreateDevice(adapter.Get(),D3D_DRIVER_TYPE_UNKNOWN,nullptr,D3D11_CREATE_DEVICE_BGRA_SUPPORT,nullptr,0,D3D11_SDK_VERSION,&dev,nullptr,&ctx),"device");
-        ComPtr<IDXGIOutput1> out1;check(output.As(&out1),"output1");
-        ComPtr<IDXGIOutputDuplication> dup;check(out1->DuplicateOutput(dev.Get(),&dup),"duplication");
+        DesktopReader reader(token,dev.Get(),route,stop.v);
+        auto dup=&reader;
     RECT plateBounds{};
     if(panel) plateBounds = subPlateClaim && !wcscmp(k,L"Xaml_WindowedPopupClass") ?
         presenterRect(*panel,shown,GetDpiForWindow(taskbar)) : *panel;
@@ -401,20 +383,16 @@ int live(DWORD parent,const wchar_t* token,HWND taskbar,const char* selected,con
     HANDLE events[]{stop.v,parentGone.v,go.v};
     if(WaitForMultipleObjects(3,events,FALSE,3500)!=WAIT_OBJECT_0+2){reason("go_wait_cancel_or_timeout");return 0;}
     guardTaskbar();DwmFlush();guardTaskbar();
-    bool heldStrip=false;
     {
         auto opening=TraySourceMask::Read(shown,initialPid);
-        Frame f(dup.Get(),450);
+        Frame f(dup,450);
         opening.merge(TraySourceMask::Read(shown,initialPid));
         if(!f.ok||opening.unsafe){reason(!f.ok?"first_frame_timeout":"unsafe_capture");throw Cancel{};}
-        capture(f,region.Get(),opening);trace.mark('c');
-        heldStrip=opening.masked();
+        capture(f,region.Get(),opening);trace.source(f.stamp);trace.mark('c');
     }
     draw();guardTaskbar();ShowWindow(glass.h,SW_SHOWNOACTIVATE);
     if(!SetEvent(ready.v))throw std::runtime_error("ready");
     printf("ready,%.3f\n",requested.hz);fflush(stdout);
-        std::vector<RECT> dirty;
-        std::vector<DXGI_OUTDUPL_MOVE_RECT> moves;
         const auto bytes=compile("cs","cs_5_0",deltaHlsl);
         ComPtr<ID3D11ComputeShader> cs;
         check(dev->CreateComputeShader(bytes->GetBufferPointer(),bytes->GetBufferSize(),nullptr,&cs),"compare shader");
@@ -483,11 +461,11 @@ int live(DWORD parent,const wchar_t* token,HWND taskbar,const char* selected,con
         }
         {
             auto mask=TraySourceMask::Read(shown,initialPid);
-            Frame f(dup.Get(),0);
-            if(f.ok&&((heldStrip&&!mask.masked())||intersects(f,box,dirty,moves))){
+            Frame f(dup,clock);
+            if(f.ok){
                 mask.merge(TraySourceMask::Read(shown,initialPid));
                 if(mask.unsafe)throw Cancel{};
-                capture(f,latest.Get(),mask);trace.mark('c');heldStrip=mask.masked();queued=true;
+                capture(f,latest.Get(),mask);trace.source(f.stamp);trace.mark('c');queued=true;
             }
         }
         if(!pending&&queued)startCompare();
@@ -501,6 +479,9 @@ int live(DWORD parent,const wchar_t* token,HWND taskbar,const char* selected,con
 int wmain(int argc,wchar_t** argv){
     try{
         if(argc==2&&!wcscmp(argv[1],L"--self-test"))return
+            shellBar(L"Shell_SecondaryTrayWnd",42,42) && shellBar(L"Shell_TrayWnd",42,42) &&
+            !shellBar(L"Shell_TrayWnd",0,0) && !shellBar(L"Shell_SecondaryTrayWnd",76,42) &&
+            !shellBar(L"WorkerW",42,42) &&
             presenterRect({3100,2019,3263,2110},{3087,2006,3276,2123},120).top==2009 &&
             presenterRect({3100,2019,3263,2110},{3099,2018,3264,2111},120).top==2019 && orderSelfTest()&&fixed_rim::selfTest()&&Rate::selfTest()&&panelSelfTest()&&panelAppearanceSelfTest()&&traySourceMaskSelfTest()?0:9;
         if(argc==2&&!wcscmp(argv[1],L"--verify-rim-shaders")){verifyRimShaders();return 0;}
@@ -520,5 +501,5 @@ int wmain(int argc,wchar_t** argv){
         if(argc==14)peer={_wtoi(argv[10]),_wtoi(argv[11]),_wtoi(argv[12]),_wtoi(argv[13])};
         return live(wcstoul(argv[1],nullptr,10),argv[2],reinterpret_cast<HWND>(_wcstoui64(argv[3],nullptr,10)),rate,
             argc>=10?&panel:nullptr,owner,argc==14?&peer:nullptr,subRole);
-    }catch(const Cancel&){return 0;}catch(const std::exception& e){printf("fallback,%s\n",e.what());return 20;}
+    }catch(const GenerationEnded&){return generationEnded;}catch(const Cancel&){return 0;}catch(const std::exception& e){printf("fallback,%s\n",e.what());return 20;}
 }

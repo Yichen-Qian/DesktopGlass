@@ -29,13 +29,17 @@ internal sealed unsafe class PanelRenderChannel : IDisposable
 
     public static string Name(string token) => $"Local\\DesktopGlass.Split.{token}.Appearance";
 
-    public PanelRenderChannel(string token, PanelRenderProfile initial)
+    public PanelRenderChannel(string token, PanelRenderProfile initial, string? feed = null)
     {
-        map = MemoryMappedFile.CreateNew(Name(token), sizeof(long));
+        map = MemoryMappedFile.CreateNew(Name(token), 72);
         try
         {
-            view = map.CreateViewAccessor(0, sizeof(long), MemoryMappedFileAccess.ReadWrite);
-            try { Publish(initial); }
+            view = map.CreateViewAccessor(0, 72, MemoryMappedFileAccess.ReadWrite);
+            try
+            {
+                if (feed != null) view.WriteArray(8, System.Text.Encoding.Unicode.GetBytes(feed), 0, 64);
+                Publish(initial);
+            }
             catch { view.Dispose(); throw; }
         }
         catch { map.Dispose(); throw; }

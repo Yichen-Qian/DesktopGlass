@@ -16,6 +16,7 @@ internal sealed class SplitTaskbarPreview(SplitTargetKind kind) : IDisposable
     private const int StartRetryMs = 5000;
     private const int ExitWaitMs = 850;
     private readonly SplitRimHandoff handoff = new();
+    private SharedDesktop? desktop;
     private PanelRenderChannel? appearanceChannel;
     private Target? current;
     private long retryAfter;
@@ -90,7 +91,8 @@ internal sealed class SplitTaskbarPreview(SplitTargetKind kind) : IDisposable
             stop = Create("Stop"); go = Create("Go"); prepared = Create("Prepared"); ready = Create("Ready");
             var si = new ProcessStartInfo(path) { UseShellExecute = false, CreateNoWindow = true, WorkingDirectory = dir,
                 RedirectStandardOutput = true };
-            appearanceChannel = new(token, appearance);
+            desktop = SharedDesktop.Acquire(target.Bounds);
+            appearanceChannel = new(token, appearance, desktop.Token);
             var owner = kind == SplitTargetKind.Panel ? ShellReader.OwnerProcessId(target.Handle) : 0;
             foreach (var arg in LaunchArguments(kind, Environment.ProcessId, token, target, rate, owner, exclusion))
                 si.ArgumentList.Add(arg);
@@ -154,6 +156,7 @@ internal sealed class SplitTaskbarPreview(SplitTargetKind kind) : IDisposable
         stop?.Dispose(); go?.Dispose(); prepared?.Dispose(); ready?.Dispose();
         stop = go = prepared = ready = null;
         appearanceChannel?.Dispose(); appearanceChannel = null;
+        desktop?.Dispose(); desktop = null;
         current = null;
         handoff.Reset();
     }

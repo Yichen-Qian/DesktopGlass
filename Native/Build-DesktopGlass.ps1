@@ -49,11 +49,12 @@ Copy-Item -LiteralPath $source -Destination (Join-Path $build 'MaterialSource') 
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'TaskbarGpu') -Destination (Join-Path $build 'TaskbarGpu') -Recurse
 $splitSource = Join-Path $PSScriptRoot 'TaskbarSplit'
 $splitStage = [IO.Directory]::CreateDirectory((Join-Path $build 'TaskbarSplit'))
-foreach ($name in 'LiveRim.cpp','BackdropFeed.cpp','BackdropFeed.h','TaskbarSourceMask.h','RatePolicy.h','FixedRim.h','PanelAppearance.h','PanelRim.h','Hybrid.hlsl','PanelOptics.hlsl') {
+foreach ($name in 'LiveRim.cpp','DesktopReader.h','DesktopRelay.h','BackdropFeed.cpp','BackdropFeed.h','TaskbarSourceMask.h','RatePolicy.h','FixedRim.h','PanelAppearance.h','PanelRim.h','Hybrid.hlsl','PanelOptics.hlsl') {
     Copy-Item -LiteralPath (Join-Path $splitSource $name) -Destination $splitStage.FullName
 }
 Copy-Item -LiteralPath (Join-Path $source 'SubsurfaceRimTrial.h') -Destination $splitStage.FullName
 Copy-Item -LiteralPath (Join-Path $source 'BackdropLink.h') -Destination $splitStage.FullName
+Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'TaskbarGpu\DesktopFeed.h') -Destination $splitStage.FullName
 $splitExe = Join-Path $splitStage.FullName 'DesktopGlass.SplitRim.exe'
 Push-Location -LiteralPath $splitStage.FullName
 try {
@@ -71,6 +72,11 @@ try {
             & $fxcPath /nologo /O3 @Defines /T ($kind.ToLowerInvariant() + '_5_0') /E ($kind.ToUpperInvariant()) /Fh "$symbol.generated.h" /Vn $symbol $Source
             if ($LASTEXITCODE -ne 0) { throw "$symbol shader build failed." }
         }
+    }
+    Copy-Item -LiteralPath (Join-Path $build 'TaskbarGpu\OutputRoute.h') -Destination $splitStage.FullName
+    Build-RimShaders Orient ..\TaskbarGpu\Orient.hlsl
+    foreach ($kind in 'Vs','Ps') {
+        Copy-Item -LiteralPath "Orient$kind.generated.h" -Destination (Join-Path $build 'TaskbarGpu')
     }
     Build-RimShaders Taskbar Hybrid.hlsl
     Build-RimShaders Panel PanelOptics.hlsl @('/D','DG_PANEL=1')
@@ -115,13 +121,23 @@ try {
     $header = 'inline constexpr char ShaderText[] = R"DG_SHADER(' + $shader + ')DG_SHADER";'
     Set-Content -LiteralPath (Join-Path $build 'ShaderText.generated.h') -Value $header -Encoding utf8
     $gpuArgs = @('/nologo','/std:c++20','/utf-8','/EHsc','/O2','/MT','/LD',
-        '/I.','TaskbarGpu\TaskbarGpu.cpp',
+        '/I.','TaskbarGpu\TaskbarGpu.cpp','TaskbarGpu\DesktopFeed.cpp',
         'd3d11.lib','d3dcompiler.lib','dxgi.lib','dxcore.lib','/link',"/OUT:$gpu",'/Brepro')
     & cl.exe @gpuArgs
     if ($LASTEXITCODE -ne 0 -or !(Test-Path -LiteralPath $gpu -PathType Leaf)) {
         throw "Taskbar GPU build failed ($LASTEXITCODE)."
     }
     if ($Verify) {
+        $routeSource = Join-Path (Split-Path -Parent $PSScriptRoot) 'Tests\OutputRouteTests.cpp'
+        & cl.exe /nologo /std:c++20 /EHsc /O2 /MT /DNOMINMAX /ITaskbarGpu $routeSource d3d11.lib user32.lib /Fe:OutputRouteTests.exe
+        if ($LASTEXITCODE -ne 0) { throw 'Output tests could not build' }
+        & .\OutputRouteTests.exe
+        if ($LASTEXITCODE -ne 0) { throw 'Output route or rotation regression' }
+        $linkTests = Join-Path (Split-Path -Parent $PSScriptRoot) 'Tests\BackdropLinkTests.cpp'
+        & cl.exe /nologo /std:c++20 /EHsc /O2 /MT /DNOMINMAX $linkTests user32.lib gdi32.lib dwmapi.lib /Fe:BackdropLinkTests.exe
+        if ($LASTEXITCODE -ne 0) { throw 'Backdrop source tests could not build' }
+        & .\BackdropLinkTests.exe
+        if ($LASTEXITCODE -ne 0) { throw 'Backdrop source regression' }
         $blurSource = Join-Path (Split-Path -Parent $PSScriptRoot) 'Tests\BlurInsetGeometryTests.cpp'
         & cl.exe /nologo /std:c++20 /EHsc /O2 /MT /DNOMINMAX $blurSource /Fe:BlurInsetGeometryTests.exe
         if ($LASTEXITCODE -ne 0) { throw 'Blur coverage tests could not build' }

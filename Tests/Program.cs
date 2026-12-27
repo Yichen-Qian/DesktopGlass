@@ -11,6 +11,10 @@ CheckProductContracts();
 CheckMenuMigration();
 static void CheckProductContracts()
 {
+    var wireBudget = MaterialWire.Current;
+    Require(wireBudget.FitsFrame(2400, 400) && wireBudget.FitsFrame(400, 2400));
+    Require(wireBudget.FitsFrame(4400, 1100) && !wireBudget.FitsFrame(4400, 1101));
+    Require(!wireBudget.FitsFrame(int.MaxValue, int.MaxValue) && !wireBudget.FitsFrame(31, 60));
     static long Wire(Rectangle r) => unchecked((long)((ulong)(ushort)r.Left |
         (ulong)(ushort)r.Top<<16 | (ulong)(ushort)r.Right<<32 | (ulong)(ushort)r.Bottom<<48));
     foreach (var monitor in new[]{new Rectangle(-3840,-2160,3840,2160), new Rectangle(-1920,0,1920,1080),
@@ -1047,6 +1051,11 @@ static void CheckSplitRimHandoff()
     handoff.ObserveReady();
     Require(!handoff.Expired(100000));
     Require(handoff.RetryAfterExit(100000) == 102500);
+    Require(handoff.RetryAfterExit(100000, 8) == 100000);
+    Require(handoff.RetryAfterExit(100000, 8, "dg_reason,host_hidden") == 100000);
+    Require(handoff.RetryAfterExit(100000, 0, "dg_reason,host_pid_mismatch") == 102500);
+    Require(handoff.RetryAfterExit(100000, 0, "dg_reason,host_visibility_unknown") == 102500);
+    Require(handoff.RetryAfterExit(100000, 4, "dg_reason,claim_invalid") == 102500);
     foreach (var cause in new[] { "window_rect_changed", "claim_changed", "claim_missing" })
     {
         Require(handoff.RetryAfterExit(100000, 0, "dg_reason," + cause) == 100000);

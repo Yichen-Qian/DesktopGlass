@@ -68,7 +68,17 @@ constexpr wchar_t stylePage[] = LR"JS((function (dark, red, green, blue, density
         var backdropLuma = dark ? 24 : 232;
         var light = menuTone ? menuTone === 1 : alpha*tintLuma+(1-alpha)*backdropLuma < 140;
         var menuInk = light ? '#fafdff' : '#121a25';
-        var menu = home+' #menuContainer.dgAppCommands{background:transparent!important;box-shadow:none!important}'+
+        function glyphs(scope,light,ink) {
+            if (window.matchMedia('(forced-colors: active)').matches) return '';
+            var icon=scope+' .iconContainer';
+            var filter='brightness(0) invert('+(light?'98%':'8%')+')';
+            return icon+','+icon+' .icon,'+icon+' .iconContent,'+icon+' .iconContent::before'+
+                '{color:'+ink+'!important;-webkit-text-fill-color:'+ink+'!important}'+
+                icon+' img[data-dg-ink]{-webkit-filter:'+filter+'!important;filter:'+filter+'!important}';
+        }
+        var menu = glyphs(home+' #qfContainer .suggestion',dark,ink)+
+            glyphs(home+' #menuContainer.dgAppCommands .menuItem',light,menuInk)+
+            home+' #menuContainer.dgAppCommands{background:transparent!important;box-shadow:none!important}'+
             m+'::before{content:none!important;backdrop-filter:none!important;-webkit-backdrop-filter:none!important}'+
             home+' #menuContainer.dgAppCommands > canvas.dgRim{background:rgba('+r+','+g+','+b+','+alpha+')!important;'+
             'backdrop-filter:'+filter+'!important;-webkit-backdrop-filter:'+filter+'!important}'+
@@ -103,6 +113,73 @@ constexpr wchar_t stylePage[] = LR"JS((function (dark, red, green, blue, density
     var palette = document.createElement('style');
     palette.textContent = theme();
     document.head.appendChild(palette);
+    // Packaged search also uses rasterized monochrome glyphs. A CSS text
+    // color alone cannot recolor them. Keep colored art and solid tiles intact.
+    var icons=home+' #qfContainer .suggestion .iconContainer img,'+
+        home+' #menuContainer.dgAppCommands .menuItem .iconContainer img';
+    function lineArt(img) {
+        if (!img.complete || !img.naturalWidth || !img.naturalHeight) return false;
+        try {
+            var s=document.createElement('canvas');
+            s.width=Math.min(64,img.naturalWidth);s.height=Math.min(64,img.naturalHeight);
+            var ctx=s.getContext('2d');
+            ctx.drawImage(img,0,0,s.width,s.height);
+            var rgba=ctx.getImageData(0,0,s.width,s.height).data, area=0, ink=0;
+            for (var i=0;i<rgba.length;i+=4) {
+                var a=rgba[i+3];
+                if (a<16) continue;
+                var lo=Math.min(rgba[i],rgba[i+1],rgba[i+2]), hi=Math.max(rgba[i],rgba[i+1],rgba[i+2]);
+                if (hi-lo>12) return false;
+                if (a<64 && (hi>60 && lo<195)) continue;
+                if (hi>80 && lo<175) return false;
+                var sign=hi<128?-1:1;
+                if (ink && ink!==sign) return false;
+                ink=sign;area+=a/255;
+            }
+            return area>0 && area<s.width*s.height*.42;
+        } catch (_) { return false; }
+    }
+    var seenIcons=new WeakMap();
+    function markIcon(img) {
+        if (!img.matches(icons)) return;
+        var src=img.currentSrc || img.src;
+        if (src && seenIcons.get(img)===src) return;
+        img.removeAttribute('data-dg-ink');
+        if (!img.complete || !img.naturalWidth) return;
+        seenIcons.set(img,src);
+        if (lineArt(img)) img.setAttribute('data-dg-ink','');
+    }
+    function loaded(event) { if (event.target.tagName==='IMG') markIcon(event.target); }
+    function scanIcons(root) {
+        var nodes=root.querySelectorAll(icons);
+        for (var i=0;i<nodes.length;i++) markIcon(nodes[i]);
+    }
+)JS"
+LR"JS(    // The local page can attach a predecoded image (no document load
+    // event) or recycle a detached command row with a different icon.
+    var iconWatch=new MutationObserver(function(records){
+        for (var i=0;i<records.length;i++) {
+            var change=records[i];
+            if (change.type==='attributes') {
+                var image=change.target;
+                if (image.tagName==='IMG') {
+                    seenIcons.delete(image);
+                    image.removeAttribute('data-dg-ink');
+                    markIcon(image);
+                }
+                continue;
+            }
+            for (var j=0;j<change.addedNodes.length;j++) {
+                var node=change.addedNodes[j];
+                if (node.nodeType!==1) continue;
+                if (node.tagName==='IMG') markIcon(node);
+                else if (node.childElementCount) scanIcons(node);
+            }
+        }
+    });
+    iconWatch.observe(document.body,{childList:true,subtree:true,attributes:true,attributeFilter:['src','srcset']});
+    document.addEventListener('load',loaded,true);
+    scanIcons(document);
     // The local Search template paints an opaque parent below the list.
     // It reuses that parent for scope dropdowns. Follow only its direct
     // command list and remove the marker on replacement or teardown.
@@ -129,6 +206,7 @@ LR"JS(    var menuWatch=null, list=null, rim=null, rect=null, geometry='', ticke
         }
         if (item!==list || !rim || rim.parentNode!==container) {
             clearMenu(); list=item;
+            scanIcons(list);
             rim=document.createElement('canvas');
             rim.className='dgRim'; rim.setAttribute('aria-hidden','true');
             rim.style.cssText='position:absolute;pointer-events:none;z-index:-1;background:transparent';
@@ -364,6 +442,10 @@ LR"JS(    function rebindMenu() {
         return result;
     }, dispose:function () {
         disposed=true;
+        iconWatch.disconnect();
+        document.removeEventListener('load',loaded,true);
+        var marked=document.querySelectorAll('img[data-dg-ink]');
+        for (var j=0;j<marked.length;j++) marked[j].removeAttribute('data-dg-ink');
         document.removeEventListener('keydown',keydown,true);
         document.removeEventListener('focusin',focus,true);
         document.removeEventListener('focusout',focus,true);

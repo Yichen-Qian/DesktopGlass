@@ -25,8 +25,28 @@ internal sealed class ShellEffects : IDisposable
     private readonly IdleTaskbarFrame idleFrame = new();
     private readonly Dictionary<IntPtr, Entry> active = [];
     private readonly TaskbarBodyEffects taskbarBodies;
-    private readonly SplitTaskbarPreview splitPreview = new(SplitTargetKind.Taskbar);
-    private GlassLayer? controlGlintLayer;
+    // Each Explorer bar owns its own handoff and interaction layer. Only
+    // desktop capture is shared, and only by clients on the same output.
+    private sealed class BarSession : IDisposable
+    {
+        public readonly SplitTaskbarPreview Preview = new(SplitTargetKind.Taskbar);
+        public GlassLayer? Interaction;
+        public bool Owns;
+        public BarSession()
+        {
+            try { Interaction = new(interactionOnly: true); }
+            catch (System.ComponentModel.Win32Exception error)
+            {
+                Trace.TraceWarning($"DesktopGlass capture-isolated glint layer unavailable: {error.Message}");
+            }
+        }
+        public void Dispose()
+        {
+            Preview.Dispose();
+            Interaction?.Dispose();
+        }
+    }
+    private readonly Dictionary<IntPtr, BarSession> bars = [];
     private Task<(ShellWindow Window, ShellControl[] Controls)[]>? query;
     private ShellWindow? autohideTaskbar;
     private List<Rectangle> overflowBounds = [];
@@ -41,11 +61,6 @@ internal sealed class ShellEffects : IDisposable
         this.settings = settings;
         this.onForeground = onForeground;
         taskbarBodies = new(nativeTaskbar);
-        try { controlGlintLayer = new(interactionOnly: true); }
-        catch (System.ComponentModel.Win32Exception error)
-        {
-            Trace.TraceWarning($"DesktopGlass capture-isolated glint layer unavailable: {error.Message}");
-        }
         ui = new WindowsFormsSynchronizationContext();
         frames = new System.Threading.Timer(_ => QueueFrame(), null, 0, 15);
     }
@@ -94,7 +109,6 @@ internal sealed class ShellEffects : IDisposable
     private Point lastObserved, delivered;
     private long due;
     private int priorRate;
-    private IntPtr splitOwner;
 
     // One compositor wait per display opportunity, only during a pointer burst.
     // No shell scans, backdrop reads or timer-resolution changes on this path.
@@ -154,8 +168,8 @@ internal sealed class ShellEffects : IDisposable
             if (e.Dirty || !e.Exposed) continue;
             try
             {
-                if (e.Window.Surface == Surface.Taskbar && e.Window.Handle == splitOwner && splitPreview.Ready)
-                    controlGlintLayer?.PaintInteraction(e.Window, e.Controls, p.Taskbar, mouse, false);
+                if (e.Window.Surface == Surface.Taskbar && bars.TryGetValue(e.Window.Handle, out var bar) && bar.Owns && bar.Preview.Ready)
+                    bar.Interaction?.PaintInteraction(e.Window, e.Controls, p.Taskbar, mouse, false);
                 else if (e.Window.Surface == Surface.Tray)
                     e.Layer.Paint(e.Window, e.Controls, p.Tray, mouse, false, cachedTaskbar: false);
             }
@@ -188,7 +202,7 @@ internal sealed class ShellEffects : IDisposable
         var glintRate = FrameCadence.Glint(preferences.GlobalFrameRate);
         Track(mouse, glintRate);
         var pointer = SamplePointer(mouse, glintRate);
-        var splitOwnsTaskbar = UpdateTaskbarSplit(preferences, pointer, now);
+        UpdateTaskbarSplit(preferences, pointer, now);
 
 
         foreach (var entry in active.Values.ToArray())
@@ -198,7 +212,7 @@ internal sealed class ShellEffects : IDisposable
                 var appearance = preferences.For(entry.Window.Surface);
                 var taskbar = entry.Window.Surface == Surface.Taskbar;
                 var retained = taskbar && entry.Window == autohideTaskbar;
-                if (taskbar && splitOwnsTaskbar && entry.Window.Handle == splitOwner) continue;
+                if (taskbar && bars.TryGetValue(entry.Window.Handle, out var bar) && bar.Owns) continue;
                 if (taskbar) UpdateTaskbarRims(entry, appearance, mouse, now, refresh: !retained || entry.Exposed);
                 if (retained && !entry.Exposed) continue;
                 if (!entry.Exposed)
@@ -220,7 +234,7 @@ internal sealed class ShellEffects : IDisposable
         }
 
         // A tray overlay, auto-hide transition, or in-flight task keeps the original polling behavior.
-        if (!splitPreview.Busy && autohideTaskbar is null && query is null && active.Count == 1 &&
+        if (!bars.Values.Any(b => b.Preview.Busy) && autohideTaskbar is null && query is null && active.Count == 1 &&
             active.Values.First() is { Window.Surface: Surface.Taskbar, Exposed: true, Dirty: false,
                 PendingRims: null, Layer.HasTaskbarRims: true } idleEntry)
             idleFrame.Publish(mouse, nextWindowScan, nextControlScan, nextTaskbarBodyScan, idleEntry.NextRimCapture);
@@ -278,16 +292,29 @@ internal sealed class ShellEffects : IDisposable
         }
     }
 
-    private bool UpdateTaskbarSplit(Preferences preferences, Point mouse, long now)
+    private void UpdateTaskbarSplit(Preferences preferences, Point mouse, long now)
     {
-        // The independent path only steals the taskbar base, never a popup or its interaction layer.
-        Entry? previewEntry = null;
-        foreach (var entry in active.Values)
+        foreach (var (handle, entry) in active)
+            if (entry.Window.Surface == Surface.Taskbar && !bars.ContainsKey(handle))
+                bars.Add(handle, new BarSession());
+
+        foreach (var (handle, bar) in bars)
         {
-            if (entry.Window.Surface != Surface.Taskbar) continue;
-            if (!ShellReader.IsPrimaryTaskbar(entry.Window.Handle)) continue;
-            previewEntry = entry;
+            var entry = active.GetValueOrDefault(handle);
+            if (entry?.Window.Surface != Surface.Taskbar) entry = null;
+            UpdateBar(bar, entry, preferences, mouse, now);
+            if (entry is null && !bar.Preview.Busy)
+            {
+                bars.Remove(handle);
+                bar.Dispose();
+            }
         }
+    }
+
+    private void UpdateBar(BarSession bar, Entry? previewEntry, Preferences preferences, Point mouse, long now)
+    {
+        var splitPreview = bar.Preview;
+        var controlGlintLayer = bar.Interaction;
         var observedBar=previewEntry?.Window;
         var selectedRate = preferences.GlobalFrameRate;
         if (selectedRate == 0 || previewEntry is not { Exposed: true } p ||
@@ -321,12 +348,11 @@ internal sealed class ShellEffects : IDisposable
             {
                 Trace.TraceWarning($"DesktopGlass taskbar glint presentation failed: {error.Message}");
                 controlGlintLayer.Dispose();
-                controlGlintLayer = null;
+                bar.Interaction = null;
             }
         }
         else controlGlintLayer?.ClearInteraction();
-        splitOwner = splitOwnsTaskbar ? observedBar?.Handle ?? splitOwner : IntPtr.Zero;
-        return splitOwnsTaskbar;
+        bar.Owns = splitOwnsTaskbar;
     }
 
     private void SyncWindows(List<ShellWindow> visible)
@@ -420,8 +446,8 @@ internal sealed class ShellEffects : IDisposable
         if (disposed) return;
         disposed = true;
         frames.Dispose();
-        splitPreview.Dispose();
-        controlGlintLayer?.Dispose();
+        foreach (var bar in bars.Values) bar.Dispose();
+        bars.Clear();
         if (query is { } pending)
             _ = pending.ContinueWith(failed =>
                 Trace.TraceWarning($"DesktopGlass discarded shell control scan: {failed.Exception!.GetBaseException().Message}"),

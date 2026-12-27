@@ -68,9 +68,18 @@ internal sealed class FrameDiagnostics
         lock (gate)
         {
             if (pid != worker) return;
+            if (line.StartsWith("dg_background,",StringComparison.Ordinal) ||
+                line.StartsWith("dg_path,",StringComparison.Ordinal) ||
+                line.StartsWith("dg_compute,",StringComparison.Ordinal) ||
+                line.StartsWith("dg_frames,",StringComparison.Ordinal) ||
+                line.StartsWith("dg_feed,",StringComparison.Ordinal))
+                Trace.WriteLine($"DG {pid} {line}");
+            if (line.StartsWith("dg_background,",StringComparison.Ordinal))
+                Trace.TraceInformation($"DesktopGlass {previous} background worker={pid} {line[14..]}");
             if (line.StartsWith("dg_reason,", StringComparison.Ordinal))
             {
                 lastFault = line;
+                Event(line);
                 return;
             }
             if (line.StartsWith("error,") || line.StartsWith("fallback,")) Event(line);

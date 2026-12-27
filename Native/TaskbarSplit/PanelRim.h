@@ -135,7 +135,7 @@ template<typename Guard>
 int panelRim(RECT r,const wchar_t* token,HWND host,DWORD expectedPid,RECT screen,const RECT* peer,Rate::Settings requested,
     HANDLE prepare,HANDLE go,HANDLE ready,HANDLE stop,HANDLE parent,
     ComPtr<IDXGIFactory2> factory,ComPtr<ID3D11Device> dev,ComPtr<ID3D11DeviceContext> ctx,
-    ComPtr<IDXGIOutputDuplication> dup,Guard guardHost,bool inset,bool mainPlate){
+    DesktopReader* dup,Guard guardHost,bool inset,bool mainPlate){
     panel_gpu::Layout l{};
     PanelAppearanceReader style(token);
     const auto surfaceKey=mainPlate ? sub_rim::PanelKey(host,r)
@@ -167,8 +167,11 @@ int panelRim(RECT r,const wchar_t* token,HWND host,DWORD expectedPid,RECT screen
         guardHost();
         DWORD pid=0;GetWindowThreadProcessId(host,&pid);
         DWORD cloaked=0;
-        if(!pid||pid!=expectedPid||IsIconic(host)||
-            FAILED(DwmGetWindowAttribute(host,DWMWA_CLOAKED,&cloaked,sizeof cloaked))||cloaked){reason("host_hidden_or_pid_mismatch");throw Cancel{};}
+        if(!pid||pid!=expectedPid){reason("host_pid_mismatch");throw Cancel{};}
+        if(FAILED(DwmGetWindowAttribute(host,DWMWA_CLOAKED,&cloaked,sizeof cloaked))){
+            reason("host_visibility_unknown");throw Cancel{};
+        }
+        if(cloaked||IsIconic(host)){reason("host_hidden");throw GenerationEnded{};}
         // Start can legitimately have SearchHost in the foreground. Validate visible hit ownership,
         // not foreground identity. Test interior points to avoid rounded corner hit masks.
         const POINT samples[]{{(r.left+r.right)/2,(r.top+r.bottom)/2},
@@ -281,6 +284,7 @@ int panelRim(RECT r,const wchar_t* token,HWND host,DWORD expectedPid,RECT screen
     };
     auto capture=[&](Frame& f,ID3D11Texture2D* dst){
         ComPtr<ID3D11Texture2D> raw;check(f.data.As(&raw),"panel input");
+        trace.source(f.stamp);
         for(const auto& s:sources()){
             if(IsRectEmpty(&s))continue;
             D3D11_BOX part{UINT(s.left-screen.left),UINT(s.top-screen.top),0,UINT(s.right-screen.left),UINT(s.bottom-screen.top),1};
@@ -348,7 +352,7 @@ int panelRim(RECT r,const wchar_t* token,HWND host,DWORD expectedPid,RECT screen
     HANDLE wait[]{stop,parent,go};
     if(WaitForMultipleObjects(3,wait,FALSE,3500)!=WAIT_OBJECT_0+2){reason("go_wait_cancel_or_timeout");return 0;}
     guard();
-    {Frame f(dup.Get(),350);if(!f.ok)return 7;capture(f,region.Get());trace.mark('c');}
+    {Frame f(dup,350);if(!f.ok){reason("desktop_first_read_timeout");return 7;}capture(f,region.Get());trace.mark('c');}
     draw();guard();if(glass.h)ShowWindow(glass.h,SW_SHOWNOACTIVATE);DwmFlush();guard();
     if(!inOrder()){ puts("panel_rim_order_not_visible"); return 0; }
     if(!SetEvent(ready))return 8;
@@ -364,7 +368,6 @@ int panelRim(RECT r,const wchar_t* token,HWND host,DWORD expectedPid,RECT screen
     }
     fixed_rim::Clock clock(stop,parent,requested.hz);
     meter.start();
-    std::vector<RECT> dirty;std::vector<DXGI_OUTDUPL_MOVE_RECT> moves;
     auto finishCompare=[&]{
         if(!pending)return;
         const int change=changed();
@@ -382,7 +385,7 @@ int panelRim(RECT r,const wchar_t* token,HWND host,DWORD expectedPid,RECT screen
         // transition keep drawing the previous valid pair without waiting.
         if(next.topMargin!=appearance.topMargin){
             if(!pending){
-                Frame frame(dup.Get(),0);
+                Frame frame(dup,clock);
                 if(frame.ok){
                     queued=false;
                     l.setTop(next.topMargin,fullTop);
@@ -394,9 +397,9 @@ int panelRim(RECT r,const wchar_t* token,HWND host,DWORD expectedPid,RECT screen
                 }
             }
         }else{
-            Frame f(dup.Get(),0);
-            if(f.ok)for(auto& s:sources())if(!IsRectEmpty(&s)&&intersects(f,RECT{s.left-screen.left,s.top-screen.top,s.right-screen.left,s.bottom-screen.top},dirty,moves)){
-                capture(f,latest.Get());trace.mark('c');queued=true;break;
+            Frame f(dup,clock);
+            if(f.ok){
+                capture(f,latest.Get());trace.mark('c');queued=true;
             }
             if(!pending&&queued)startCompare();
         }
@@ -409,7 +412,10 @@ int panelRim(RECT r,const wchar_t* token,HWND host,DWORD expectedPid,RECT screen
         }
         clock.beat();
         guard();
-        if(!inOrder() || (glass.h && !IsWindowVisible(glass.h))){reason("panel_rim_order_lost");return 0;}
+        if(!inOrder() || (glass.h && !IsWindowVisible(glass.h))){
+            if(endpoint){reason("surface_replaced");return generationEnded;}
+            reason("panel_rim_order_lost");return 0;
+        }
         finishCompare();
         meter.account(clock.slots.advance(ms()));
         draw();

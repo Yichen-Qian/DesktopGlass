@@ -3,6 +3,7 @@
 #undef GetCurrentTime
 #include <windows.ui.xaml.hosting.desktopwindowxamlsource.h>
 #include <winrt/Windows.UI.Xaml.Hosting.h>
+#include <winrt/Windows.UI.Xaml.Documents.h>
 #include "PopupGlass.cpp"
 #include <iostream>
 
@@ -50,6 +51,44 @@ int main()
         island.Content(root);
         Pump();
         int failed=0;
+        {
+            // A label can have a neutral local brush on its unit, independent of the number.
+            namespace doc=xaml::Documents;
+            const int before=failed;
+            panes::TextBlock value;
+            doc::Run number, unit, accent, linkText;
+            doc::Span span;
+            doc::Hyperlink link;
+            number.Text(L"30"); unit.Text(L" minutes"); accent.Text(L"!"); linkText.Text(L"link");
+            media::SolidColorBrush black({182,0,0,0}), blue({255,10,80,255});
+            black.Opacity(.75);
+            unit.Foreground(black); accent.Foreground(blue); linkText.Foreground(black);
+            span.Inlines().Append(unit); link.Inlines().Append(linkText);
+            value.Inlines().Append(number); value.Inlines().Append(span);
+            value.Inlines().Append(accent); value.Inlines().Append(link);
+            root.Children().Append(value);
+            const auto original=number.ReadLocalValue(doc::TextElement::ForegroundProperty());
+            ForegroundBrushes text;
+            auto paint=[&](bool light) {
+                unsigned visited=0;
+                VisitPopupForeground(text,value,light,.3f,false,false,visited);
+            };
+            paint(true);
+            auto brush=unit.Foreground().as<media::SolidColorBrush>();
+            if (brush.Color().R<240 || brush.Color().A!=182 || brush.Opacity()!=.75) ++failed;
+            if (accent.Foreground()!=blue || linkText.Foreground()!=black || black.Color().R!=0) ++failed;
+            if (number.ReadLocalValue(doc::TextElement::ForegroundProperty())!=original) ++failed;
+            paint(false);
+            if (unit.Foreground().as<media::SolidColorBrush>().Color().R!=ForegroundBrushes::Dark.R) ++failed;
+            text.Reset();
+            if (unit.Foreground()!=black) ++failed;
+            paint(true);
+            unit.Foreground(blue);
+            text.Reset();
+            if (unit.Foreground()!=blue) ++failed;
+            root.Children().Clear();
+            std::cout << "inline foreground failures=" << failed-before << std::endl;
+        }
         {
             panes::Grid plate;
             plate.Name(L"ControlCenterRegion");

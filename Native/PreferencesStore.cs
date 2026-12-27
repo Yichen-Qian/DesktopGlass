@@ -35,7 +35,10 @@ internal static class PreferencesStore
                 }.MigrateGroups();
             }
         }
-        catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException) { }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException)
+        {
+            System.Diagnostics.Trace.TraceWarning($"DesktopGlass settings unavailable: {error.GetType().Name}");
+        }
         return Preferences.Default;
     }
 

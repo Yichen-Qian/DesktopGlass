@@ -10,6 +10,7 @@
 #include "BackdropBlur.h"
 #include "BlurInsetGeometry.h"
 #include <algorithm>
+#include <vector>
 
 namespace xaml = winrt::Windows::UI::Xaml;
 namespace comp = winrt::Windows::UI::Composition;
@@ -141,8 +142,91 @@ void SurfaceBlur::PrimeMenu(xaml::FrameworkElement const& item, int strength, fl
     catch (...) { CancelLayout(); }
 }
 
+// Clone only siblings below the nested plate. Using an ancestor of our
+// own underlay as a source would feed the blur back into itself.
+struct NestedBlur {
+    struct Part {
+        comp::Visual source{nullptr};
+        winrt::Windows::Foundation::Numerics::float2 origin{};
+        bool operator==(Part const&) const = default;
+    };
+    std::vector<Part> parts;
+    winrt::Windows::Foundation::Numerics::float2 size{};
+    comp::ContainerVisual stack{nullptr};
+    comp::CompositionEffectBrush target{nullptr};
+    ~NestedBlur(){
+        try { if(target)target.SetSourceParameter(L"Backdrop",target.Compositor().CreateBackdropBrush()); }catch(...){}
+    }
+};
+
+void SurfaceBlur::FollowParent(SurfaceBlur const* base) noexcept {
+    try {
+        if(!base || !base->receiver || !base->receiver->active || !base->underlay ||
+           !brush || !underlay || !visual || !owner.get()){nested.reset();return;}
+        using Tree=xaml::Media::VisualTreeHelper;
+        using Element=xaml::FrameworkElement;
+        const auto faceElement=owner.get();
+        const auto size=visual.Size();
+        if(size.x<=0 || size.y<=0){nested.reset();return;}
+        std::vector<xaml::DependencyObject> backing;
+        for(xaml::DependencyObject w=base->underlay;w;w=Tree::GetParent(w))backing.push_back(w);
+        std::vector<NestedBlur::Part> parts;
+        bool found=false;
+        for(xaml::DependencyObject branch=underlay;branch;){
+            auto parent=Tree::GetParent(branch);
+            if(!parent)break;
+            const auto end=Tree::GetChildrenCount(parent);
+            bool before=false;
+            for(int i=end-1;i>=0;--i){
+                auto sibling=Tree::GetChild(parent,i);
+                if(sibling==branch){before=true;continue;}
+                if(!before)continue;
+                auto e=sibling.try_as<Element>();
+                if(!e || !e.IsLoaded() || e.Visibility()!=xaml::Visibility::Visible || e.Opacity()<=0)continue;
+                auto point=faceElement.TransformToVisual(e).TransformPoint({0,0});
+                const bool plate=std::find(backing.begin(),backing.end(),sibling)!=backing.end();
+                if(!plate && (point.X>=e.ActualWidth() || point.Y>=e.ActualHeight() ||
+                              point.X+size.x<=0 || point.Y+size.y<=0))continue;
+                auto source=ElementCompositionPreview::GetElementVisual(e);
+                parts.push_back({source,{point.X,point.Y}});
+                if(plate){found=true;break;}
+            }
+            if(found || std::find(backing.begin(),backing.end(),parent)!=backing.end())break;
+            branch=parent;
+        }
+        if(!found){nested.reset();return;}
+        if(nested && nested->target==brush && nested->size==size && nested->parts==parts)return;
+        auto next=std::make_shared<NestedBlur>();
+        const auto c=brush.Compositor();
+        auto stack=c.CreateContainerVisual();
+        stack.Size(size);
+        const auto sample=[&](comp::Visual const& source,auto offset){
+            auto surface=c.CreateVisualSurface();
+            surface.SourceOffset(offset);
+            surface.SourceSize(size);
+            surface.SourceVisual(source);
+            return c.CreateSurfaceBrush(surface);
+        };
+        for(auto const& part:parts){
+            auto layer=c.CreateSpriteVisual();
+            layer.Size(size);
+            layer.Brush(sample(part.source,part.origin));
+            stack.Children().InsertAtBottom(layer);
+        }
+        auto input=sample(stack,winrt::Windows::Foundation::Numerics::float2{});
+        next->parts=std::move(parts);
+        next->size=size;
+        next->stack=stack;
+        nested.reset();
+        brush.SetSourceParameter(L"Backdrop",input);
+        next->target=brush;
+        nested=std::move(next);
+    }catch(...){nested.reset();}
+}
+
 void SurfaceBlur::Clear() noexcept
 {
+    nested.reset();
     receiver.reset();
     quickSizeLifetime.reset();
     quickSizeChanged.revoke();
@@ -286,6 +370,7 @@ bool SurfaceBlur::Apply(xaml::FrameworkElement const& background, int strength, 
             const auto source = comp::CompositionEffectSourceParameter(L"Backdrop");
             const auto graph = winrt::make<GaussianBlur>(source);
             const auto properties = winrt::single_threaded_vector<winrt::hstring>({L"GlassBlur.Radius"});
+            nested.reset();
             receiver.reset();
             brush = compositor.CreateEffectFactory(graph, properties).CreateBrush();
             brush.SetSourceParameter(L"Backdrop", compositor.CreateBackdropBrush());

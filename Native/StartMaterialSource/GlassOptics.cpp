@@ -73,8 +73,7 @@ bool Backdrop::Read(void const* data, size_t length)
     static_assert(sizeof(header) == material_protocol::FrameHeaderBytes);
     if (!data || length < sizeof(header)) return false;
     std::memcpy(&header, data, sizeof(header));
-    if (header.width < material_protocol::MinFrameDimension || header.width > material_protocol::MaxFrameDimension ||
-        header.height < material_protocol::MinFrameDimension || header.height > material_protocol::MaxFrameDimension ||
+    if (!material_protocol::FitsFrame(header.width, header.height) ||
         header.left < -100000 || header.left > 100000 || header.top < -100000 || header.top > 100000 ||
         length != sizeof(header) + 4ull * header.width * header.height) return false;
     auto first = static_cast<unsigned char const*>(data) + sizeof(header);
@@ -86,8 +85,7 @@ bool Backdrop::Read(void const* data, size_t length)
 bool Backdrop::CaptureSmallRegion(RECT region)
 {
     const auto width = region.right - region.left, height = region.bottom - region.top;
-    if (width < material_protocol::MinFrameDimension || width > material_protocol::MaxFrameDimension ||
-        height < material_protocol::MinFrameDimension || height > material_protocol::MaxFrameDimension) return false;
+    if (!material_protocol::FitsFrame(width, height)) return false;
     const auto bytes = 4ull * width * height;
     // Reserve before acquiring GDI handles; publish only after a successful copy.
     pixels.reserve(bytes);

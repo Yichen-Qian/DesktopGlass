@@ -9,9 +9,11 @@
 namespace glass_optics {
 
 struct BackdropReceiver;
+struct NestedBlur;
 class SurfaceBlur
 {
     std::shared_ptr<BackdropReceiver> receiver;
+    std::shared_ptr<NestedBlur> nested;
     winrt::weak_ref<winrt::Windows::UI::Xaml::FrameworkElement> owner;
     winrt::weak_ref<winrt::Windows::UI::Xaml::Controls::Panel> slotParent;
     winrt::Windows::UI::Xaml::Controls::Canvas underlay{nullptr};
@@ -33,6 +35,7 @@ class SurfaceBlur
     void CancelLayout() noexcept;
 
 public:
+    void FollowParent(SurfaceBlur const*) noexcept;
     void Follow(HWND,RECT) noexcept;
     ~SurfaceBlur() { Clear(); }
     bool Apply(winrt::Windows::UI::Xaml::FrameworkElement const& background, int strength, float radius = 0, bool inside = false);

@@ -8,8 +8,10 @@
 #include <winrt/Windows.Foundation.h>
 #include <winrt/Windows.Graphics.Capture.h>
 #include <winrt/Windows.Graphics.DirectX.Direct3D11.h>
+#include "DesktopRelay.h"
 #include <cstdio>
 #include <memory>
+#include <algorithm>
 #include <string>
 
 namespace {
@@ -23,7 +25,9 @@ struct Report {
     void Set(const char* state,HRESULT hr=S_OK){
         if(last==state)return;
         last=state;
-        printf("dg_background,%s,%08lx\n",state,hr);fflush(stdout);
+        LARGE_INTEGER at{};
+        QueryPerformanceCounter(&at);
+        printf("dg_background,%s,%08lx,qpc=%lld\n",state,hr,at.QuadPart);fflush(stdout);
     }
 };
 struct Link {
@@ -72,6 +76,10 @@ struct Stream {
         closed=item.Closed([event=ended](auto const&,auto const&){SetEvent(event->get());});
         session.StartCapture();
     }
+    unsigned samples{};
+    ULONGLONG reportAt=GetTickCount64();
+    long long begin{},lastStamp{};
+    double maxGap{};
     bool Copy(Source source,RECT area,ID3D11DeviceContext* ctx,IDXGISwapChain1* chain){
         auto frame=pool.TryGetNextFrame();if(!frame)return false;
         while(auto next=pool.TryGetNextFrame())frame=next;
@@ -87,7 +95,19 @@ struct Stream {
         check_hresult(chain->GetBuffer(0,IID_PPV_ARGS(out.put())));
         D3D11_BOX region{UINT(box.left),UINT(box.top),0,UINT(box.right),UINT(box.bottom),1};
         ctx->CopySubresourceRegion(out.get(),0,0,0,0,input.get(),0,&region);
-        check_hresult(chain->Present(0,0));return true;
+        check_hresult(chain->Present(0,0));
+        const auto t=frame.SystemRelativeTime().count();
+        if(!begin)begin=t;
+        if(lastStamp)maxGap=std::max(maxGap,(t-lastStamp)/10000.);
+        lastStamp=t;++samples;
+        return true;
+    }
+    void ReportFrames(ULONGLONG tick){
+        if(tick-reportAt>=1000){
+            reportAt=tick;
+            printf("dg_feed,%lld,%lld,%u,%.3f\n",samples?begin:0,lastStamp,samples,maxGap);fflush(stdout);
+            begin=0;samples=0;maxGap=0.;
+        }
     }
 };
 struct Producer {
@@ -111,35 +131,58 @@ struct Producer {
         check_hresult(factory->CreateSwapChainForCompositionSurfaceHandle(device.get(),surface.get(),&sc,nullptr,chain.put()));
     }
     void Run(std::stop_token stop,Link const& link,Source source,Report& report){
+        DesktopRelay relay;
+        const auto input=source.wallpaper ? relay.Open(source,link.area) : source;
         Stream stream;
-        stream.Begin(source,link.area,device.get());
+        stream.Begin(input,link.area,device.get());
         const auto start=GetTickCount64();
         ULONGLONG pulse=0;
-        bool confirmed=false;
+        BackdropBindingWatch binding;
+        UINT_PTR receiver=0;
         HANDLE events[]{stream.signal->get(),stream.ended->get()};
         while(!stop.stop_requested()){
             const DWORD result=WaitForMultipleObjects(2,events,FALSE,16);
-            if(result==WAIT_OBJECT_0+1 || result==WAIT_FAILED)break;
+            if(result==WAIT_FAILED)winrt::throw_last_error();
+            if(result==WAIT_OBJECT_0+1){report.Set("source_closed");break;}
+            if(source.wallpaper && !relay.Current()){
+                report.Set("desktop_relay_invalid");break;
+            }
             Source now{};
-            if(!link.Current()||Resolve(link.host,link.area,now)||!(source==now))break;
+            if(!link.Current()){report.Set("offer_changed");break;}
+            if(auto why=Resolve(link.host,link.area,now)){report.Set(why);break;}
+            if(!(source==now)){report.Set("source_changed");break;}
             auto tick=GetTickCount64();
-            if(result==WAIT_OBJECT_0 && stream.Copy(source,link.area,ctx.get(),chain.get()) && !pulse){
-                if(!link.Current()||Resolve(link.host,link.area,now)||!(source==now))break;
+            const bool presented=result==WAIT_OBJECT_0 && stream.Copy(input,link.area,ctx.get(),chain.get());
+            stream.ReportFrames(tick);
+            if(presented && !pulse){
+                if(!link.Current()||Resolve(link.host,link.area,now)||!(source==now)){
+                    report.Set("source_changed_before_ready");break;
+                }
+                if(source.wallpaper){
+                    if(!SetPropW(link.host,link.keys.wallpaper,source.wallpaper))winrt::throw_last_error();
+                }else RemovePropW(link.host,link.keys.wallpaper);
                 if(!SetPropW(link.host,link.keys.source,source.hwnd)||
                    !SetPropW(link.host,link.keys.pulse,reinterpret_cast<HANDLE>(tick))||
                    !SetPropW(link.host,link.keys.ready,link.offer))winrt::throw_last_error();
                 pulse=tick;
-                report.Set("frame_available");
+                report.Set(source.wallpaper?"desktop_frame_available":"frame_available");
             }
             if(!pulse && tick-start>1000)throw winrt::hresult_error(HRESULT_FROM_WIN32(ERROR_TIMEOUT));
             if(pulse && tick-pulse>=50){
                 if(!SetPropW(link.host,link.keys.pulse,reinterpret_cast<HANDLE>(tick)))winrt::throw_last_error();
                 pulse=tick;
             }
-            if(!confirmed && pulse && GetPropW(link.host,link.keys.bound)==link.offer){
-                confirmed=true; report.Set("window_bound");
+            const bool bound=pulse && GetPropW(link.host,link.keys.bound)==link.offer;
+            const auto next=reinterpret_cast<UINT_PTR>(GetPropW(link.host,link.keys.status));
+            if(next!=receiver){
+                receiver=next;
+                printf("dg_background,receiver_%s,%u\n",
+                    next<sizeof(statuses)/sizeof(*statuses)?statuses[next]:"invalid_status",bound?1:0);
+                fflush(stdout);
             }
-            if(pulse && !confirmed && tick-start>1500)report.Set("host_not_bound");
+            if(pulse) {
+                if (const char* state=binding.Observe(GetTickCount64(),bound)) report.Set(state);
+            }
         }
         link.Withdraw();
     }
@@ -160,7 +203,7 @@ void Serve(std::stop_token stop, HWND host,DWORD pid,RECT area,IDXGIAdapter* ada
                 producer.Run(stop,link,source,report);
             } catch(winrt::hresult_error const& error) {
                 link.Withdraw();
-                report.Set("native_capture_error",error.code());
+                report.Set(source.wallpaper?"desktop_capture_error":"native_capture_error",error.code());
                 for(int i=0;i<20&&!stop.stop_requested()&&link.Current();++i)Sleep(50);
                 break;
             }

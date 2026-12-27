@@ -8,6 +8,7 @@ internal sealed class SplitRimHandoff
 
     private const int ReadyTimeoutMs = 4500;
     private const int StopTimeoutMs = 700;
+    internal const int GenerationEnded = 8;
     private const int PlannedRetryMs = 350;
     private const int UnexpectedExitRetryMs = 2500;
     private Phase phase;
@@ -43,6 +44,9 @@ internal sealed class SplitRimHandoff
     // controller's live target, geometry stability, ownership and a departed child.
     public long RetryAfterExit(long now, int exitCode = 0, string reason = "")
     {
+        // Hidden windows and stale layout claims end a generation. Stdout is asynchronous and
+        // may arrive after HasExited, so do not depend on that message here.
+        if (exitCode == GenerationEnded) return now;
         if (exitCode == 0 && reason is "dg_reason,claim_missing" or "dg_reason,claim_changed" or "dg_reason,window_rect_changed")
             return now;
         return now + (IsStopping ? PlannedRetryMs : UnexpectedExitRetryMs);

@@ -51,8 +51,7 @@ internal sealed class StartMaterialSession : NativeWindow, IDisposable
         if (word == 0) return;
         var box = PickerRimGeometry.Decode(word);
         var wire = MaterialWire.Current;
-        if (box.Width < wire.MinFrameDimension || box.Height < wire.MinFrameDimension ||
-            box.Width > wire.MaxFrameDimension || box.Height > wire.MaxFrameDimension ||
+        if (!wire.FitsFrame(box.Width, box.Height) ||
             !Rectangle.Inflate(panel.Bounds, 30, 30).Contains(box)) return;
         var epoch = Volatile.Read(ref streamEpoch);
         var crop = panel with { Bounds = box };

@@ -143,6 +143,17 @@ int main()
     if (!backdrop.Read(pixels.data(), pixels.size()) || !EqualRect(&expected, &backdrop.bounds) ||
         backdrop.pixels.back() != 0xaf || backdrop.Read(pixels.data(), pixels.size() - 1))
         return 1;
+    static_assert(material_protocol::FitsFrame(4400,1100) && !material_protocol::FitsFrame(4400,1101));
+    static_assert(!material_protocol::FitsFrame(INT_MAX,INT_MAX) && !material_protocol::FitsFrame(31,60));
+    for (auto w : {2400,400}) {
+        const int h = 2400*400/w;
+        std::vector<unsigned char> strip(sizeof(header)+4*w*h);
+        int spec[]{-2600,-2400,w,h};
+        std::memcpy(strip.data(),spec,sizeof(spec));
+        glass_optics::Backdrop copy;
+        if (!copy.Read(strip.data(),strip.size()) || copy.bounds.right!=-2600+w ||
+            copy.bounds.bottom!=-2400+h || copy.Read(strip.data(),strip.size()-1)) return 1;
+    }
     header[2] = material_protocol::MaxFrameDimension + 1;
     std::memcpy(pixels.data(), header, sizeof(header));
     if (backdrop.Read(pixels.data(), pixels.size()) || !EqualRect(&expected, &backdrop.bounds))

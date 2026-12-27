@@ -69,7 +69,8 @@ bool PanelBounds(xaml::FrameworkElement const& border, HWND relay, RECT& bounds,
     const auto height = ReadControl(relay, L"DesktopGlass.StartMaterial.Height");
     const auto left = ReadControl(relay, L"DesktopGlass.StartMaterial.X");
     const auto top = ReadControl(relay, L"DesktopGlass.StartMaterial.Y");
-    if (width < 32 || width > (TaskbarHost() ? 8192 : 2048) || height < 24 || height > 2048 ||
+    if (width < 32 || height < 24 || !material_protocol::FitsPixels(width, height) ||
+        !std::isfinite(border.ActualWidth()) || !std::isfinite(border.ActualHeight()) ||
         std::abs(width - border.ActualWidth() * scale) > 16 * scale ||
         std::abs(height - border.ActualHeight() * scale) > 16 * scale ||
         left < -100000 || left > 100000 || top < -100000 || top > 100000) return false;
@@ -107,6 +108,18 @@ bool OverflowBounds(xaml::Controls::Border const& border, RECT& bounds, float& s
         return true;
     }
     return false;
+}
+
+glass_optics::Settings MainOptics(HWND relay, unsigned int body)
+{
+    const auto transparency = ReadControl(relay, L"DesktopGlass.StartMaterial.Transparency");
+    const auto refraction = ReadControl(relay, L"DesktopGlass.StartMaterial.Refraction");
+    const auto blur = ReadControl(relay, L"DesktopGlass.StartMaterial.Blur");
+    return {
+        transparency ? 1 - (std::clamp(transparency, 1, 101) - 1) / 100.f : .66f,
+        refraction ? (std::clamp(refraction, 1, 101) - 1) / 100.f : .8f,
+        static_cast<float>(std::clamp(blur, 1, 31) - 1),
+        static_cast<unsigned int>(ReadControl(relay, L"DesktopGlass.StartMaterial.Tint")), body};
 }
 
 glass_optics::Settings InsetSettings(HWND relay, bool tray, bool darkBase)
@@ -353,14 +366,7 @@ struct Property
         if (!PanelBounds(border, relay, bounds, scale)) { if(blurLayer)blurLayer->Follow(nullptr,{}); mainPlate.Clear(); return; }
         auto pointer = glass_optics::GlintPoint();
         const auto finish = static_cast<glass_optics::Finish>(static_cast<int>(mode) - static_cast<int>(Mode::Lens));
-        const auto transparency = ReadControl(relay, L"DesktopGlass.StartMaterial.Transparency");
-        const auto refraction = ReadControl(relay, L"DesktopGlass.StartMaterial.Refraction");
-        const auto blur = ReadControl(relay, L"DesktopGlass.StartMaterial.Blur");
-        const glass_optics::Settings settings{
-            transparency ? 1 - (std::clamp(transparency, 1, 101) - 1) / 100.f : .66f,
-            refraction ? (std::clamp(refraction, 1, 101) - 1) / 100.f : .8f,
-            static_cast<float>(std::clamp(blur, 1, 31) - 1),
-            static_cast<unsigned int>(ReadControl(relay, L"DesktopGlass.StartMaterial.Tint")), panelHitFill};
+        const auto settings = MainOptics(relay, panelHitFill);
         const auto gpuRim =
             ReadControl(relay, L"DesktopGlass.StartMaterial.GpuRim") == 1;
         // The edge worker replaces only the rim, never the full backdrop.
@@ -377,7 +383,7 @@ struct Property
     }
 
     void PaintInset(HWND relay, xaml::FrameworkElement const& panel, RECT panelBounds, float scale,
-        glass_optics::Backdrop const& source, LONG sequence, Tone tone, POINT cursor, InsetFrames& frames, sub_rim::InsetPlane& tiles)
+        glass_optics::Backdrop const& source, LONG sequence, Tone tone, POINT cursor, InsetFrames& frames, sub_rim::InsetPlane& tiles, glass_optics::SurfaceBlur const* base)
     {
         if (!InsetMaterial(role) || !optics) return;
         auto control = element.get();
@@ -399,8 +405,10 @@ struct Property
         const auto color = role == Role::ScrollThumb ? (darkBase ? 0xE0E9F5u : 0x415A73u) :
             (darkBase ? 0x152536u : 0xE7EFF8u);
         const auto body = color | static_cast<unsigned int>(std::lround(opacity * 2.55f)) << 24;
+        // The collapsed tile belongs to Start on both sides of the GPU handoff.
+        // Only its decorative body fill is local. Scroll furniture is unrelated.
         const auto settings = expanded ? InsetSettings(relay, false, darkBase) :
-            glass_optics::Settings{.55f, preview ? .87f : .72f, .5f, 0, body};
+            preview ? MainOptics(relay, body) : glass_optics::Settings{.55f, .72f, .5f, 0, body};
         const auto pointer = expanded ? RimPointer(bounds, cursor, 78.f * scale) : POINT{};
         const auto radius = expanded ? material_protocol::PanelRadius : preview ? 5.f : size.Width * .5f;
         bool folderGpu = false;
@@ -413,7 +421,8 @@ struct Property
         }
         else folderTrial.Clear();
         // Keep the underlying Start app labels blurred before and after rim handoff.
-        if (expanded) ApplyBlur(control, settings.blur, radius);
+        if (expanded && ApplyBlur(control, settings.blur, radius) && blurLayer)
+            blurLayer->FollowParent(base);
         // First paint and changes to geometry or appearance stay on the original path.
         if(preview && ReadControl(relay, L"DesktopGlass.StartMaterial.RimRate") && insetSequence && sequence && optics->Bitmap())
         {
@@ -710,9 +719,12 @@ struct ThreadStyle
                     const bool open = inset.role == Role::FolderPanel && control && control.IsLoaded() && control.XamlRoot() == border.XamlRoot() &&
                         control.ActualWidth() > 0 &&
                         !FindAncestor(control, [](auto const& parent) { return parent.Visibility() != xaml::Visibility::Visible; });
-                    if (!open) inset.folderTrial.Clear();
+                    if (!open) {
+                        inset.folderTrial.Clear();
+                        if(inset.role==Role::FolderPanel && inset.blurLayer)inset.blurLayer->FollowParent(nullptr);
+                    }
                     const auto insetTone = open && folderTone != Tone::Auto ? folderTone : preferredTone;
-                    inset.PaintInset(relay, border, bounds, scale, frameReader.Backdrop(), frameReader.Sequence(), insetTone, cursor, insetFrames, insets);
+                    inset.PaintInset(relay, border, bounds, scale, frameReader.Backdrop(), frameReader.Sequence(), insetTone, cursor, insetFrames, insets, property.blurLayer.get());
                     if (open) { modalOpen = true; folderBounds = inset.insetBounds; }
                 } catch (...) {}
             }
@@ -1296,7 +1308,15 @@ struct Site : winrt::implements<Site, IObjectWithSite, IVisualTreeServiceCallbac
 
             xaml::DependencyProperty property{nullptr};
             Role role;
-            if ((label || inAction || groupLabel || alphabetIndexLabel) && control.try_as<xaml::Controls::TextBlock>())
+            // Recommendation rows supply their own title and subtitle names.
+            // Bind by the actual Start list, not by the displayed app or document.
+            const bool recommendation = !search && type.ends_with(L".TextBlock") &&
+                FindAncestor(control, [](auto const& e) {
+                    auto n=e.Name();
+                    return n==L"TopLevelSuggestionsContainer" || n==L"MoreSuggestionsContainer" ||
+                        n==L"MoreSuggestionsRoot" || n==L"RecommendedList";
+                });
+            if ((label || inAction || groupLabel || alphabetIndexLabel || recommendation) && control.try_as<xaml::Controls::TextBlock>())
             {
                 role = Role::Label;
                 property = xaml::Controls::TextBlock::ForegroundProperty();

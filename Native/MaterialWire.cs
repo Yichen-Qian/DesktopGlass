@@ -12,6 +12,11 @@ internal sealed record MaterialWire(int ProtocolRevision, int ComponentRevision,
 
     public int MaxFrameBytes => FrameHeaderBytes + MaxFrameDimension * MaxFrameDimension * sizeof(int);
 
+    // V72 maps have a fixed byte budget. The historical square side is not a stride.
+    public bool FitsFrame(int width, int height) =>
+        width >= MinFrameDimension && height >= MinFrameDimension &&
+        (long)width * height <= (MaxFrameBytes - FrameHeaderBytes) / sizeof(int);
+
     private static MaterialWire Load()
     {
         using var resource = typeof(MaterialWire).Assembly.GetManifestResourceStream("DesktopGlass.MaterialProtocol");
